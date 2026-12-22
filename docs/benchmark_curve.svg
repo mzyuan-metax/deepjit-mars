@@ -66,14 +66,14 @@
 <circle cx="643.3" cy="131.2" r="3.5" fill="#d62728"/>
 <circle cx="786.7" cy="125.6" r="3.5" fill="#d62728"/>
 <circle cx="930.0" cy="135.4" r="3.5" fill="#d62728"/>
-<polyline points="70.0,364.0 213.3,338.1 356.7,302.7 500.0,287.6 643.3,281.7 786.7,327.6 930.0,309.0" fill="none" stroke="#2ca02c" stroke-width="2.5"/>
-<circle cx="70.0" cy="364.0" r="3.5" fill="#2ca02c"/>
-<circle cx="213.3" cy="338.1" r="3.5" fill="#2ca02c"/>
-<circle cx="356.7" cy="302.7" r="3.5" fill="#2ca02c"/>
-<circle cx="500.0" cy="287.6" r="3.5" fill="#2ca02c"/>
-<circle cx="643.3" cy="281.7" r="3.5" fill="#2ca02c"/>
-<circle cx="786.7" cy="327.6" r="3.5" fill="#2ca02c"/>
-<circle cx="930.0" cy="309.0" r="3.5" fill="#2ca02c"/>
+<polyline points="70.0,379.0 213.3,352.0 356.7,285.5 500.0,262.8 643.3,268.4 786.7,264.2 930.0,281.7" fill="none" stroke="#2ca02c" stroke-width="2.5"/>
+<circle cx="70.0" cy="379.0" r="3.5" fill="#2ca02c"/>
+<circle cx="213.3" cy="352.0" r="3.5" fill="#2ca02c"/>
+<circle cx="356.7" cy="285.5" r="3.5" fill="#2ca02c"/>
+<circle cx="500.0" cy="262.8" r="3.5" fill="#2ca02c"/>
+<circle cx="643.3" cy="268.4" r="3.5" fill="#2ca02c"/>
+<circle cx="786.7" cy="264.2" r="3.5" fill="#2ca02c"/>
+<circle cx="930.0" cy="281.7" r="3.5" fill="#2ca02c"/>
 <rect x="74" y="44" width="235" height="115" fill="#ffffff" opacity="0.88" stroke="#ccc"/>
 <line x1="80" y1="58" x2="102" y2="58" stroke="#1f77b4" stroke-width="2.5"/>
 <circle cx="91" cy="58" r="3.5" fill="#1f77b4"/>

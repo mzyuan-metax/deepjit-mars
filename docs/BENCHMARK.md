@@ -7,18 +7,18 @@
 
 | 形状 (M×N×K) | hcBLAS (基准) | hctlassEx BF16 | hcTriton | TileLang | DeepGEMM 原生 | DeepGEMM(DeepJIT 版) |
 |---|---|---|---|---|---|---|
-| 512³ | 23.1 (100%) | 14.5 (62.8%) | 13.7 (59.3%) | 5.0 (21.6%) | 5.2 (22.5%) | 7.0 (30.3%) |
-| 1024³ | 88.9 (100%) | 84.0 (94.5%) | 31.3 (35.2%) | 22.1 (24.9%) | 30.1 (33.9%) | 33.5 (37.7%) |
-| 2048³ | 129.2 (100%) | 130.0 (100.6%) | 68.1 (52.7%) | 30.1 (23.3%) | 117.7 (91.1%) | 61.7 (47.8%) |
-| 4096³ | 194.5 (100%) | 193.7 (99.6%) | 84.9 (43.7%) | 39.4 (20.3%) | **176.1 (90.5%)** | **101.4 (52.1%)** |
-| 4096×4096×14336 | 198.1 (100%) | 202.2 (102.1%) | 88.7 (44.8%) | 34.4 (17.4%) | **194.9 (98.4%)** | 80.6 (40.7%) |
-| 2048×7168×2048 | 166.5 (100%) | 173.3 (104.1%) | 79.9 (48.0%) | 39.3 (23.6%) | **161.1 (96.8%)** | **89.5 (53.8%)** |
-| 8192³ | 225.1 (100%) | 202.3 (89.9%) | 88.6 (39.4%) | 40.3 (17.9%) | **215.2 (95.6%)** | 103.6 (46.0%) |
+| 512³ | 23.1 (100%) | 14.5 (62.8%) | 13.7 (59.3%) | 5.0 (21.6%) | 5.2 (22.5%) | 6.0 (26.0%) |
+| 1024³ | 88.9 (100%) | 84.0 (94.5%) | 31.3 (35.2%) | 22.1 (24.9%) | 30.1 (33.9%) | 30.0 (33.7%) |
+| 2048³ | 129.2 (100%) | 130.0 (100.6%) | 68.1 (52.7%) | 30.1 (23.3%) | 117.7 (91.1%) | 68.1 (52.7%) |
+| 4096³ | 194.5 (100%) | 193.7 (99.6%) | 84.9 (43.7%) | 39.4 (20.3%) | **176.1 (90.5%)** | **115.2 (59.2%)** |
+| 4096×4096×14336 | 198.1 (100%) | 202.2 (102.1%) | 88.7 (44.8%) | 34.4 (17.4%) | **194.9 (98.4%)** | **116.5 (58.8%)** |
+| 2048×7168×2048 | 166.5 (100%) | 173.3 (104.1%) | 79.9 (48.0%) | 39.3 (23.6%) | **161.1 (96.8%)** | **95.9 (57.6%)** |
+| 8192³ | 225.1 (100%) | 202.3 (89.9%) | 88.6 (39.4%) | 40.3 (17.9%) | **215.2 (95.6%)** | **121.0 (53.8%)** |
 
-**几何平均（7 形状）**：hctlassEx 92.2% · DeepGEMM 原生 **66.5%** · hcTriton 45.6% · DeepGEMM(DeepJIT 版) 43.3% · TileLang 21.1%。
+**几何平均（7 形状）**：hctlassEx 92.2% · DeepGEMM 原生 **66.5%** · DeepGEMM(DeepJIT 版) 46.9% · hcTriton 45.6% · TileLang 21.1%。
 
 > - **DeepGEMM 原生** = deep-gemm-mars v0.5.0 的 `bf16_gemm_nt`（执行层为 `torch.matmul` = hcBLAS），故其 90–98% hcBLAS 的结果即“hcBLAS 路径 + Python 包装开销”（4096³ 0.7807 ms vs hcBLAS 0.7067 ms）
-> - **DeepGEMM(DeepJIT 版)** = 同一 API 经 `deep_jit` 扩展走 JIT HPCC kernel（`backend='deepjit'`）
+> - **DeepGEMM(DeepJIT 版)** = 同一 API 经 `deep_jit` 扩展走 JIT HPCC kernel（`backend='deepjit'`）；当前最优形态：256×128×64 单 shared 缓冲 + 寄存器双缓冲 + kernel 句柄缓存（4096³ 115.2 TFLOPS）
 > - TileLang = `examples/gemm/example_gemm.py` 的 BF16 变体（5 配置扫描最优，block 128×128×32, num_stages=3）
 > - hctlassEx = `FusedMoeGEMM` 单专家（topk=1）稠密 BF16 代理（其 `ScaledGEMM` 无 BF16 入口）
 
@@ -27,12 +27,12 @@
 **两者不是同一执行路径**：
 
 1. **原生版不是 JIT kernel**：deep-gemm-mars v0.5.0 是纯 Python API 层（无 JIT、无 native 扩展），`bf16_gemm_nt` 直接调用 `torch.matmul` = **hcBLAS 厂商库**。因此它本质上是「hcBLAS 路径 + Python 包装开销」，4096³ 0.7807 ms vs hcBLAS 0.7067 ms（包装开销约 0.074 ms ≈ 10%），故为 90.5% hcBLAS；形状越大包装占比越小（8192³ 95.6%、14336 形状 98.4%），小形状被包装拖累（512³ 仅 22.5%）。
-2. **DeepJIT 版是自研 kernel**：同一 API 经 `deep_jit` 扩展走 htcc 编译的 wmma BF16 kernel（256×128×32、16 warps、PAD=4、4×32-bit 共享写、寄存器预取、向量化 epilogue），4096³ 101.4 TFLOPS = 52.1% hcBLAS（纯 sweep 峰值 109.3，完整路径含形状分发与 JIT 查找 101.4）。
+2. **DeepJIT 版是自研 kernel**：同一 API 经 `deep_jit` 扩展走 htcc 编译的 wmma BF16 kernel（256×128×64、16 warps、PAD=4、单 shared 缓冲 + 寄存器双缓冲、4×32-bit 共享写、向量化 epilogue、kernel 句柄缓存），4096³ 115.2 TFLOPS = 59.2% hcBLAS（独立 sweep 峰值 116.1）。
 3. **差距（约 1.7–1.9×）在 kernel 微架构，不在 JIT 运行时**：
-   - hcBLAS/hctlass 用 128×128×64 多级流水 + 跨 warp 预载 + cute 布局；自研受 wmma 16×16×16 指令与 2-stage 寄存器预取限制（试过 4-stage/BK=64 反而更慢：32.1/18.0 TFLOPS）
+   - hcBLAS/hctlass 用 128×128×64 多级流水 + 跨 warp 预载 + cute 布局；自研已做到 BK=64 单缓冲寄存器双缓冲（115 TFLOPS），继续加深（4-stage）反而更慢（32.1 TFLOPS）
    - 无硬件 async copy：`__builtin_htc_ldg_b128_bsm` 在 stride 不等时地址错位（带 pad 不可用），寄存器级 `load_global_async128` 可用但 107.4 TFLOPS 与 v18 持平
    - 输出写仅部分向量化（v20 共享暂存 + 16B 写，+1.9%）
-4. **一句话**：原生版 = 厂商 BLAS 的代理，DeepJIT 版 = 我们用 JIT 基础设施手写的 kernel；前者接近 hcBLAS 是“应该的”，后者的价值在于**无厂商库依赖、可按形状特化、可 JIT 分发**，当前达到 hcBLAS 的 52%（4096³）、8192³ 46%、2048×7168×2048 53.8%。
+4. **一句话**：原生版 = 厂商 BLAS 的代理，DeepJIT 版 = 我们用 JIT 基础设施手写的 kernel；前者接近 hcBLAS 是“应该的”，后者的价值在于**无厂商库依赖、可按形状特化、可 JIT 分发**，当前达到 hcBLAS 的 59.2%（4096³）、8192³ 53.8%、2048×7168×2048 57.6%、4096×4096×14336 58.8%。
 
 ## 2. 注意力算子对比（BF16，非因果，`b=1, h=16/32, d=128`，FLOPs = 4·b·s²·h·d）
 
@@ -82,6 +82,17 @@
 | v18 | 256×128×32，warp 64×32，GROUP_M=4，16 warps | 107.8 | 55.4% |
 | v20 | 共享暂存 + 16B 向量化输出写 | 109.3 | 56.2% |
 | 完整路径（形状特化 + epilogue） | 方阵 256×128 / 高K 128×256 | 101.4 | 52.1% |
+| v23/v24 单缓冲 | 256×128×64 单 shared + 寄存器双缓冲 + 句柄缓存 | **115.2** | **59.2%** |
+
+## 4b. 参考 mma_perf 的优化（16×16×16 MMA 视角）
+
+mma_perf 的 239 TFLOPS 峰值内核（`wmma_kernel_flops`）结构是：每 warp 持有 **1 个 A fragment + 1 个 B fragment + 1 个累加 fragment**，在寄存器里循环 10000 次 `mma_sync`，不访问 shared/HBM。据此三条可迁移的优化原则：
+
+1. **减少寄存器压力**：mma_perf 每 warp 只有 1 个累加器（4 regs）；我们 64×32 warp tile 是 MF×NF=4×2=8 个累加器（32 regs）+ 4 个 A fragment + 2 个 B fragment。按此把 KV/A fragment 声明收进内层循环作用域、避免数组残留（v23 的小改）。
+2. **提高 fragment 复用率**：一次 A fragment 加载配合 NF 次 B fragment 复用；mma_perf 复用率 ∞（零访存）。我们按 BK=64 把每个 A fragment 复用到 8 次 MMA（MF×NF），相比 BK=32 提升 2×（这正是 93.7 → 115 TFLOPS 的主因）。
+3. **提高并发 CTA 数**：峰值内核 grid 巨大（无 smem 限制，全 SM 占满）；我们用 256×128 双缓冲时 smem 58112B 只能 1 CTA/SM（16 warps），改单缓冲（smem 29056B）后同 SM 可驻留 2 CTA，等效占用翻倍。
+
+按此实现（v23：单缓冲 + 寄存器双缓冲 + BK=64）在 4096³ 达 115.2 TFLOPS（59.2% hcBLAS），8192³ 121.0。再往上（逼近峰值）需要硬件 async copy 与更大的 K 深度——Mars 的 bsm async 有 stride 地址缺陷（§5.1），gvm 版 107 TFLOPS 无额外收益。
 
 ## 5. 关键硬件发现
 
@@ -110,7 +121,7 @@
 
 ## 8. 证据与复现
 
-- GEMM：`scratch/final_bench2.py`（hcBLAS/hcTriton/hctlassEx）、`scratch/dgm_native_bench.py`（DeepGEMM 原生）、`scratch/tileops_gemm_all.py`（TileOps）、`scratch/tl_bench.py`（TileLang）
-- 注意力：`attention/bench_attn.py`（native/fa2/fa3/triton）、`scratch/tl_attn.py`（TileLang）、`scratch/tileops_attn.py`（TileOps）、`attention/run_attn_deepjit.cpp`（fa2/fa3-DeepJIT）
+- GEMM：`scratch/final_bench2.py`（hcBLAS/hcTriton/hctlassEx）、`scratch/dgm_native_bench.py`（DeepGEMM 原生）、`scratch/tl_bench.py`（TileLang）
+- 注意力：`attention/bench_attn.py`（native/fa2/fa3/triton）、`scratch/tl_attn.py`（TileLang）、`attention/run_attn_deepjit.cpp`（fa2/fa3-DeepJIT）
 - DeepJIT GEMM/attention kernel：`deepjit-mars-work/kernels/`、`deepjit-mars-work/attention/`
 - 仓库：deepjit-mars / deep-gemm-mars（见各自 README）

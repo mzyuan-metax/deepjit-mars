@@ -12,9 +12,10 @@ namespace wmma = hthpcc::wmma;
 // B: N x K row-major bf16, out = A @ B^T: M x N row-major bf16).
 //
 // Tuned configuration (Mars 64-lane warp, 16x16x16 BF16 MMA):
-//   block 256x128, BK=32, PAD=4, warp tile 64x32, 16 warps,
-//   double-buffered shared memory, register-staged global loads,
-//   L2 block swizzle GROUP_M=4, 4x 32-bit shared stores per 16B chunk.
+//   block 256x128, BK=64, PAD=4, warp tile 64x32, 16 warps,
+//   SINGLE shared buffer (halves smem => 2 CTAs/SM) with register
+//   double-buffering (global->register prefetch overlapped with MMA),
+//   4x32-bit shared stores, L2 block swizzle GROUP_M=4.
 //
 // Template axes are the DeepJIT specialization dimension.
 template <int BM, int BN, int BK, int PAD, int WT_M, int WT_N, int GROUP_M>
@@ -51,8 +52,9 @@ __device__ __forceinline__ void bf16_gemm_impl(const hpcc_bfloat16* __restrict__
     const int wm = warp / NW_N;
     const int wn = warp % NW_N;
 
-    __shared__ hpcc_bfloat16 sa[2][BM * (BK + PAD)];
-    __shared__ hpcc_bfloat16 sb[2][BN * (BK + PAD)];
+    __shared__ hpcc_bfloat16 smem_raw[BM * (BK + PAD) + BN * (BK + PAD)];
+    hpcc_bfloat16* sa = smem_raw;
+    hpcc_bfloat16* sb = smem_raw + BM * (BK + PAD);
 
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[MF][NF];
     #pragma unroll
@@ -85,14 +87,14 @@ __device__ __forceinline__ void bf16_gemm_impl(const hpcc_bfloat16* __restrict__
             }
         }
     };
-    auto commit_stage = [&](int s) {
+    auto commit_stage = [&]() {
         #pragma unroll
         for (int l = 0; l < NA; ++l) {
             const int idx = tid + l * THREADS;
             if (idx < CA) {
                 const int r = idx / (BK / VEC);
                 const int c = (idx % (BK / VEC)) * VEC;
-                unsigned int* p = reinterpret_cast<unsigned int*>(&sa[s][r * (BK + PAD) + c]);
+                unsigned int* p = reinterpret_cast<unsigned int*>(&sa[r * (BK + PAD) + c]);
                 const unsigned int* q = reinterpret_cast<const unsigned int*>(&ra[l]);
                 p[0] = q[0]; p[1] = q[1]; p[2] = q[2]; p[3] = q[3];
             }
@@ -103,7 +105,7 @@ __device__ __forceinline__ void bf16_gemm_impl(const hpcc_bfloat16* __restrict__
             if (idx < CB) {
                 const int r = idx / (BK / VEC);
                 const int c = (idx % (BK / VEC)) * VEC;
-                unsigned int* p = reinterpret_cast<unsigned int*>(&sb[s][r * (BK + PAD) + c]);
+                unsigned int* p = reinterpret_cast<unsigned int*>(&sb[r * (BK + PAD) + c]);
                 const unsigned int* q = reinterpret_cast<const unsigned int*>(&rb[l]);
                 p[0] = q[0]; p[1] = q[1]; p[2] = q[2]; p[3] = q[3];
             }
@@ -112,10 +114,9 @@ __device__ __forceinline__ void bf16_gemm_impl(const hpcc_bfloat16* __restrict__
 
     const int ktiles = K / BK;
     issue_load(0);
-    commit_stage(0);
+    commit_stage();
     __syncthreads();
     for (int kt = 0; kt < ktiles; ++kt) {
-        const int s = kt & 1;
         if (kt + 1 < ktiles)
             issue_load((kt + 1) * BK);
 
@@ -124,20 +125,22 @@ __device__ __forceinline__ void bf16_gemm_impl(const hpcc_bfloat16* __restrict__
             wmma::fragment<wmma::matrix_a, 16, 16, 16, hpcc_bfloat16, wmma::row_major> fa[MF];
             #pragma unroll
             for (int i = 0; i < MF; ++i)
-                wmma::load_matrix_sync(fa[i], &sa[s][(wm * WT_M + i * 16) * (BK + PAD) + kk * 16], BK + PAD);
+                wmma::load_matrix_sync(fa[i], &sa[(wm * WT_M + i * 16) * (BK + PAD) + kk * 16], BK + PAD);
             #pragma unroll
             for (int j = 0; j < NF; ++j) {
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, hpcc_bfloat16, wmma::col_major> fb;
-                wmma::load_matrix_sync(fb, &sb[s][(wn * WT_N + j * 16) * (BK + PAD) + kk * 16], BK + PAD);
+                wmma::load_matrix_sync(fb, &sb[(wn * WT_N + j * 16) * (BK + PAD) + kk * 16], BK + PAD);
                 #pragma unroll
                 for (int i = 0; i < MF; ++i)
                     wmma::mma_sync(acc[i][j], fa[i], fb, acc[i][j]);
             }
         }
 
-        if (kt + 1 < ktiles)
-            commit_stage(s ^ 1);
-        __syncthreads();
+        if (kt + 1 < ktiles) {
+            __syncthreads();
+            commit_stage();
+            __syncthreads();
+        }
     }
 
     const int r0 = ((lane >> 4) << 2);
