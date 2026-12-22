@@ -24,7 +24,7 @@ DeepJIT 的 Mars HTHPCC 后端移植：保留上游 header-only C++20 公共层�
 ```bash
 g++ -std=c++20 -O2 -DDJ_DISABLE_GIL=1 \
   -Iinclude -I<torch>/include -I/opt/hpcc/include -I/opt/hpcc/include/hcr \
-  tests/bench_deepjit_gemm.cpp \
+  tests/test_backend.cpp \
   -L<torch>/lib -Wl,-rpath,<torch>/lib -L/opt/hpcc/lib -Wl,-rpath,/opt/hpcc/lib \
   -ltorch_cpu -ltorch_cuda -ltorch -lc10 -lc10_cuda -l:libhcruntime.so -ldl -lpthread \
   -o bench_deepjit_gemm
@@ -34,7 +34,7 @@ g++ -std=c++20 -O2 -DDJ_DISABLE_GIL=1 \
 
 ```bash
 ./tests/test_backend          # vector-add 正确性 + 缓存复用
-./tests/run_final_bench       # BF16 GEMM 多形状正确性 + 性能
+./tests/run_final_bench       # BF16 GEMM 多形状正确性 + 性能（见 tests/archive/ 下的 sweep 驱动）
 ```
 
 真机验证记录：vector add PASS；BF16 GEMM maxdiff 0.015625（BF16 精度级）；冷编译 ~1.1–1.3 s，磁盘缓存命中 ~1.4 ms，内存缓存命中 ~50 µs。
