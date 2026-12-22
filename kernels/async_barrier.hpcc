@@ -1,0 +1,58 @@
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+
+// Try defeating the compiler's address folding: source pointer computed into a
+// register the optimizer cannot see through (inline asm barrier).
+extern "C" __global__ void bar1(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * 40];
+    const int tid = threadIdx.x;
+    for (int l = 0; l < 2; ++l) {
+        const int idx = tid + l * 256;
+        if (idx < 512) {
+            const int r = idx >> 2, c = (idx & 3) << 3;
+            unsigned long long s = (unsigned long long)(in + (size_t)r * 32 + c);
+            asm volatile("" : "+r"(s));
+            __builtin_htc_ldg_b128_bsm(&sa[r * 40 + c], (void*)s, 0, -1, true, true, false, true);
+        }
+    }
+    __builtin_htc_arrive(64); __syncthreads();
+    for (int i = tid; i < 128 * 40; i += 256) raw[i] = sa[i];
+}
+// Variant: source offset computed separately as int (no pointer arithmetic CSE)
+extern "C" __global__ void bar2(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * 40];
+    const int tid = threadIdx.x;
+    for (int l = 0; l < 2; ++l) {
+        const int idx = tid + l * 256;
+        if (idx < 512) {
+            const int r = idx >> 2, c = (idx & 3) << 3;
+            int soff = r * 32 + c;
+            asm volatile("" : "+r"(soff));
+            const int doff = r * 40 + c;
+            __builtin_htc_ldg_b128_bsm(&sa[doff], const_cast<unsigned short*>(in + soff),
+                                       0, -1, true, true, false, true);
+        }
+    }
+    __builtin_htc_arrive(64); __syncthreads();
+    for (int i = tid; i < 128 * 40; i += 256) raw[i] = sa[i];
+}
+// Variant: helper noinline computing src pointer
+__device__ __noinline__ const unsigned short* src_ptr(const unsigned short* in, int off) {
+    return in + off;
+}
+extern "C" __global__ void bar3(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * 40];
+    const int tid = threadIdx.x;
+    for (int l = 0; l < 2; ++l) {
+        const int idx = tid + l * 256;
+        if (idx < 512) {
+            const int r = idx >> 2, c = (idx & 3) << 3;
+            const unsigned short* s = src_ptr(in, r * 32 + c);
+            __builtin_htc_ldg_b128_bsm(&sa[r * 40 + c], const_cast<unsigned short*>(s),
+                                       0, -1, true, true, false, true);
+        }
+    }
+    __builtin_htc_arrive(64); __syncthreads();
+    for (int i = tid; i < 128 * 40; i += 256) raw[i] = sa[i];
+}
