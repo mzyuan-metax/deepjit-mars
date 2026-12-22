@@ -1,0 +1,82 @@
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hpcc_async.h>
+#include <hc_runtime.h>
+
+// 512 chunks of 16B: dst stride 40 ushorts (80B), src stride 32 ushorts (64B).
+// Style 1: plain bsm, flags (true,true,false,true)
+extern "C" __global__ void st1(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * 40];
+    const int tid = threadIdx.x;
+    for (int l = 0; l < 2; ++l) {
+        const int idx = tid + l * 256;
+        if (idx < 512) {
+            const int r = idx >> 2, c = (idx & 3) << 3;
+            __builtin_htc_ldg_b128_bsm(&sa[r * 40 + c], const_cast<unsigned short*>(in) + (size_t)r * 32 + c,
+                                       0, -1, true, true, false, true);
+        }
+    }
+    __builtin_htc_arrive(64); __syncthreads();
+    for (int i = tid; i < 128 * 40; i += 256) raw[i] = sa[i];
+}
+// Style 2: predicator form (like hctlass)
+extern "C" __global__ void st2(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * 40];
+    const int tid = threadIdx.x;
+    for (int l = 0; l < 2; ++l) {
+        const int idx = tid + l * 256;
+        if (idx < 512) {
+            const int r = idx >> 2, c = (idx & 3) << 3;
+            __builtin_htc_ldg_b128_bsm_predicator(&sa[r * 40 + c], const_cast<unsigned short*>(in) + (size_t)r * 32 + c,
+                                                  0, true, true, true, false, true, 1, 1, HPCC_ICMP_EQ);
+        }
+    }
+    __builtin_htc_arrive(64); __syncthreads();
+    for (int i = tid; i < 128 * 40; i += 256) raw[i] = sa[i];
+}
+// Style 3: hpcc_async pipeline_memcpy_async
+extern "C" __global__ void st3(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * 40];
+    const int tid = threadIdx.x;
+    for (int l = 0; l < 2; ++l) {
+        const int idx = tid + l * 256;
+        if (idx < 512) {
+            const int r = idx >> 2, c = (idx & 3) << 3;
+            __pipeline_memcpy_async(&sa[r * 40 + c], const_cast<unsigned short*>(in) + (size_t)r * 32 + c, 16, 0);
+        }
+    }
+    __builtin_htc_arrive(64); __syncthreads();
+    for (int i = tid; i < 128 * 40; i += 256) raw[i] = sa[i];
+}
+// Style 4: byte-offset shared pointer + byte-offset global pointer, no struct deref
+extern "C" __global__ void st4(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * 40];
+    const int tid = threadIdx.x;
+    for (int l = 0; l < 2; ++l) {
+        const int idx = tid + l * 256;
+        if (idx < 512) {
+            const int r = idx >> 2, c = (idx & 3) << 3;
+            __builtin_htc_ldg_b128_bsm((void*)((char*)sa + (r * 40 + c) * 2),
+                                       (void*)((const char*)in + (r * 32 + c) * 2),
+                                       0, -1, true, true, false, true);
+        }
+    }
+    __builtin_htc_arrive(64); __syncthreads();
+    for (int i = tid; i < 128 * 40; i += 256) raw[i] = sa[i];
+}
+// Style 5: dst pointer computed with explicit arithmetic in one expression
+extern "C" __global__ void st5(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * 40];
+    const int tid = threadIdx.x;
+    for (int l = 0; l < 2; ++l) {
+        const int idx = tid + l * 256;
+        if (idx < 512) {
+            const int r = idx >> 2, c = (idx & 3) << 3;
+            unsigned short* d = sa + (r * 40 + c);
+            const unsigned short* s = in + (r * 32 + c);
+            __builtin_htc_ldg_b128_bsm(d, const_cast<unsigned short*>(s), 0, -1, true, true, false, true);
+        }
+    }
+    __builtin_htc_arrive(64); __syncthreads();
+    for (int i = tid; i < 128 * 40; i += 256) raw[i] = sa[i];
+}

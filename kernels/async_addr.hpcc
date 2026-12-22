@@ -1,0 +1,24 @@
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+
+// Copy one 16-byte chunk from global into shared at a byte offset, then dump
+// the first 256 bytes of shared to global (as uint32) to see where it lands.
+template <int BYTEOFF>
+__device__ __forceinline__ void probe(unsigned int* out, const unsigned int* in) {
+    __shared__ unsigned char smem[512];
+    const int tid = threadIdx.x;
+    for (int i = tid; i < 512; i += blockDim.x) smem[i] = 0;
+    __syncthreads();
+    if (tid == 0) {
+        __builtin_htc_ldg_b128_bsm(smem + BYTEOFF,
+                                   const_cast<unsigned int*>(in),
+                                   0, -1, true, true, false, true);
+    }
+    __builtin_htc_arrive(64);
+    __syncthreads();
+    for (int i = tid; i < 128; i += blockDim.x) out[i] = reinterpret_cast<unsigned int*>(smem)[i];
+}
+
+#define DEF(NM, OFF) extern "C" __global__ void NM(unsigned int* out, const unsigned int* in) { probe<OFF>(out, in); }
+DEF(a_0, 0) DEF(a_8, 8) DEF(a_16, 16) DEF(a_32, 32) DEF(a_64, 64) DEF(a_80, 80) DEF(a_96, 96) DEF(a_112, 112) DEF(a_128, 128)

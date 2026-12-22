@@ -1,0 +1,24 @@
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+
+// PAD=8, 256 threads, 2 chunks each; then dump raw 128*40 ushorts.
+extern "C" __global__ void pad_dump(const unsigned short* in, unsigned short* raw, unsigned long long* addrs) {
+    __shared__ unsigned short sa[128 * 40];
+    const int tid = threadIdx.x;
+    if (tid == 0) addrs[0] = (unsigned long long)(void*)sa;
+    constexpr int VEC = 8, CA = 128 * 32 / VEC, BK = 32, PAD = 8;
+    for (int l = 0; l < 2; ++l) {
+        const int idx = tid + l * 256;
+        if (idx < CA) {
+            const int r = idx / (BK / VEC);
+            const int c = (idx % (BK / VEC)) * VEC;
+            __builtin_htc_ldg_b128_bsm(&sa[r * (BK + PAD) + c],
+                                       const_cast<unsigned short*>(in) + (size_t)r * BK + c,
+                                       0, -1, true, true, false, true);
+        }
+    }
+    __builtin_htc_arrive(64);
+    __syncthreads();
+    for (int idx = tid; idx < 128 * 40; idx += 256) raw[idx] = sa[idx];
+}

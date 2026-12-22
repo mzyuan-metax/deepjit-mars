@@ -80,7 +80,9 @@ __device__ __forceinline__ void bf16_gemm_impl(const hpcc_bfloat16* __restrict__
             if (idx < BM * BK / VEC) {
                 const int r = idx / (BK / VEC);
                 const int c = (idx % (BK / VEC)) * VEC;
-                *reinterpret_cast<uint4*>(&sa[s][r * (BK + PAD) + c]) = ra[l];
+                unsigned int* p = reinterpret_cast<unsigned int*>(&sa[s][r * (BK + PAD) + c]);
+                const unsigned int* q = reinterpret_cast<const unsigned int*>(&ra[l]);
+                p[0] = q[0]; p[1] = q[1]; p[2] = q[2]; p[3] = q[3];
             }
         }
         #pragma unroll
@@ -89,7 +91,9 @@ __device__ __forceinline__ void bf16_gemm_impl(const hpcc_bfloat16* __restrict__
             if (idx < BN * BK / VEC) {
                 const int r = idx / (BK / VEC);
                 const int c = (idx % (BK / VEC)) * VEC;
-                *reinterpret_cast<uint4*>(&sb[s][r * (BK + PAD) + c]) = rb[l];
+                unsigned int* p = reinterpret_cast<unsigned int*>(&sb[s][r * (BK + PAD) + c]);
+                const unsigned int* q = reinterpret_cast<const unsigned int*>(&rb[l]);
+                p[0] = q[0]; p[1] = q[1]; p[2] = q[2]; p[3] = q[3];
             }
         }
     };
@@ -144,11 +148,6 @@ __device__ __forceinline__ void bf16_gemm_impl(const hpcc_bfloat16* __restrict__
 
 extern "C" __global__ void bf16_gemm_nt(const hpcc_bfloat16* a, const hpcc_bfloat16* b,
                                         hpcc_bfloat16* out, int M, int N, int K) {
-    bf16_gemm_impl<128, 128, 32, 2, 32, 32, 8>(a, b, out, M, N, K);
+    bf16_gemm_impl<256, 128, 32, 4, 64, 32, 4>(a, b, out, M, N, K);
 }
 
-// Alternate specialization: 128x64 block, BK=64, 2 stages (smem 50688 B), 8 warps (32x32 warp tile)
-extern "C" __global__ void bf16_gemm_nt_bk64(const hpcc_bfloat16* a, const hpcc_bfloat16* b,
-                                             hpcc_bfloat16* out, int M, int N, int K) {
-    bf16_gemm_impl<128, 64, 64, 2, 32, 32, 8>(a, b, out, M, N, K);
-}

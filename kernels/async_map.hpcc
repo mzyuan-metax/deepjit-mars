@@ -1,0 +1,30 @@
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+
+// Copy a 128x32 bf16 tile from global into padded shared via ldg_b128_bsm,
+// then dump shared back to global row-major (no padding) to verify mapping.
+extern "C" __global__ void copy_test(const unsigned short* in, unsigned short* out) {
+    __shared__ unsigned short sa[128 * 40];
+    const int tid = threadIdx.x;
+    constexpr int VEC = 8;
+    constexpr int CA = 128 * 32 / VEC;   // 512 chunks
+    constexpr int NA = (CA + 255) / 256;  // 2
+    constexpr int PAD = 8, BK = 32;
+    for (int l = 0; l < NA; ++l) {
+        const int idx = tid + l * 256;
+        if (idx < CA) {
+            const int r = idx / (BK / VEC);
+            const int c = (idx % (BK / VEC)) * VEC;
+            __builtin_htc_ldg_b128_bsm(&sa[r * (BK + PAD) + c],
+                                       const_cast<unsigned short*>(in) + (size_t)r * 32 + c,
+                                       0, -1, true, true, false, true);
+        }
+    }
+    __builtin_htc_arrive(64);
+    __syncthreads();
+    for (int idx = tid; idx < 128 * 32; idx += 256) {
+        const int r = idx / 32, c = idx % 32;
+        out[r * 32 + c] = sa[r * (32 + PAD) + c];
+    }
+}

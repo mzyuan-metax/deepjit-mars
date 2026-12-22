@@ -1,0 +1,41 @@
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+
+// Probe: each of 16 threads issues one 16B async copy; then wait with arrive(64+X).
+template <int X>
+__device__ __forceinline__ void probe1(float* out, const float* in) {
+    __shared__ float smem[64];
+    const int tid = threadIdx.x;
+    if (tid < 16)
+        __builtin_htc_ldg_b128_bsm(&smem[tid * 4], const_cast<float*>(&in[tid * 4]),
+                                   0, -1, true, true, false, true);
+    __builtin_htc_arrive(64 + X);
+    __syncthreads();
+    if (tid < 64) out[tid] = smem[tid];
+}
+
+// Probe: two batches of 16 copies into two buffers; wait for first with arrive(64+X).
+template <int X>
+__device__ __forceinline__ void probe2(float* out, const float* in) {
+    __shared__ float smem[2][64];
+    const int tid = threadIdx.x;
+    if (tid < 16) {
+        __builtin_htc_ldg_b128_bsm(&smem[0][tid * 4], const_cast<float*>(&in[tid * 4]),
+                                   0, -1, true, true, false, true);
+        __builtin_htc_ldg_b128_bsm(&smem[1][tid * 4], const_cast<float*>(&in[64 + tid * 4]),
+                                   0, -1, true, true, false, true);
+    }
+    __builtin_htc_arrive(64 + X);
+    __syncthreads();
+    // stage 0 must be ready; stage 1 may not be
+    if (tid < 64) out[tid] = smem[0][tid];
+    __builtin_htc_arrive(64);
+    __syncthreads();
+    if (tid < 64) out[64 + tid] = smem[1][tid];
+}
+
+#define DEF(NM, FN, X) extern "C" __global__ void NM(float* out, const float* in) { FN<X>(out, in); }
+DEF(p1_0, probe1, 0) DEF(p1_1, probe1, 1) DEF(p1_2, probe1, 2) DEF(p1_4, probe1, 4)
+DEF(p1_8, probe1, 8) DEF(p1_16, probe1, 16) DEF(p1_32, probe1, 32) DEF(p1_48, probe1, 48)
+DEF(p2_0, probe2, 0) DEF(p2_16, probe2, 16) DEF(p2_32, probe2, 32)

@@ -1,0 +1,44 @@
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+
+// Probe completion ordering: after issuing N copies, how many arrive(64+X)
+// are needed to see each chunk; and whether arrive is cumulative.
+template <int KCOORDS>
+__device__ __forceinline__ void probe(float* out, const float* in) {
+    __shared__ float smem[4][64];
+    const int tid = threadIdx.x;
+    // 4 copies per active thread (tid < 16): 4 chunks of 16B
+    for (int st = 0; st < 4 && st < KCOORDS; ++st) {
+        if (tid < 16)
+            __builtin_htc_ldg_b128_bsm(&smem[st][tid * 4], const_cast<float*>(&in[st*64 + tid*4]),
+                                       0, -1, true, true, false, true);
+    }
+    // Wait with arrive(64) after each stage consume
+    for (int st = 0; st < 4; ++st) {
+        if (st > 0) {
+            if (st > 1) { __builtin_htc_arrive(64); }
+            __syncthreads();
+        }
+        if (tid < 64) out[st*64 + tid] = smem[st][tid];
+    }
+}
+
+// What does arrive(64+N) actually mean for the *number of copies*?
+// Variant: 16 threads each issue one copy into smem[0]; after arrive(64+N)
+// dump smem[0][0..3] per active thread (4 floats each).
+template <int N>
+__device__ __forceinline__ void count_wait(float* out, const float* in) {
+    __shared__ float smem[16 * 4];
+    const int tid = threadIdx.x;
+    if (tid < 16)
+        __builtin_htc_ldg_b128_bsm(&smem[tid * 4], const_cast<float*>(&in[tid * 4]),
+                                   0, -1, true, true, false, true);
+    __builtin_htc_arrive(64 + N);
+    __syncthreads();
+    if (tid < 64) out[tid] = smem[tid];
+}
+
+#define DEF(NM, N) extern "C" __global__ void NM(float* out, const float* in) { count_wait<N>(out, in); }
+DEF(c_0, 0) DEF(c_1, 1) DEF(c_2, 2) DEF(c_3, 3) DEF(c_4, 4)
+DEF(c_5, 5) DEF(c_8, 8) DEF(c_12, 12) DEF(c_16, 16) DEF(c_32, 32)

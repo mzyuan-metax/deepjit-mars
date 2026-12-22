@@ -1,0 +1,49 @@
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+
+// Variant 1: explicit row loop, byte-pointer arithmetic, PAD=8.
+extern "C" __global__ void pad_rowsync(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * 40];
+    const int tid = threadIdx.x;
+    for (int r = tid; r < 128; r += 256) {
+        for (int c = 0; c < 32; c += 8) {
+            __builtin_htc_ldg_b128_bsm(&sa[r * 40 + c],
+                                       (void*)((const char*)in + (r * 32 + c) * 2),
+                                       0, -1, true, true, false, true);
+        }
+    }
+    __builtin_htc_arrive(64);
+    __syncthreads();
+    for (int idx = tid; idx < 128 * 40; idx += 256) raw[idx] = sa[idx];
+}
+// Variant 2: explicit chunk mapping using tid directly.
+extern "C" __global__ void pad_chunks(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * 40];
+    const int tid = threadIdx.x;
+    for (int idx = tid; idx < 512; idx += 256) {
+        const int r = idx >> 2;
+        const int c = (idx & 3) << 3;
+        __builtin_htc_ldg_b128_bsm(&sa[r * 40 + c],
+                                   (void*)((const char*)in + (r * 32 + c) * 2),
+                                   0, -1, true, true, false, true);
+    }
+    __builtin_htc_arrive(64);
+    __syncthreads();
+    for (int idx = tid; idx < 128 * 40; idx += 256) raw[idx] = sa[idx];
+}
+// Variant 3: PAD=4 (stride 36 elements = 72 bytes, not 16-aligned)
+extern "C" __global__ void pad4_chunks(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * 36];
+    const int tid = threadIdx.x;
+    for (int idx = tid; idx < 512; idx += 256) {
+        const int r = idx >> 2;
+        const int c = (idx & 3) << 3;
+        __builtin_htc_ldg_b128_bsm(&sa[r * 36 + c],
+                                   (void*)((const char*)in + (r * 32 + c) * 2),
+                                   0, -1, true, true, false, true);
+    }
+    __builtin_htc_arrive(64);
+    __syncthreads();
+    for (int idx = tid; idx < 128 * 36; idx += 256) raw[idx] = sa[idx];
+}

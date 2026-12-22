@@ -10,10 +10,14 @@ namespace wmma = hthpcc::wmma;
 
 // Mars BF16 GEMM implementation template (A: M x K row-major bf16,
 // B: N x K row-major bf16, out = A @ B^T: M x N row-major bf16).
-// Tunable template axes: block tile (BM,BN), K step (BK), shared-memory
-// padding (PAD), warp tile (WT_M,WT_N). 64-lane wave, 16x16x16 BF16 MMA.
-// Register-staged double-buffered global loads; 2 stages by default.
-template <int BM, int BN, int BK, int PAD, int WT_M, int WT_N, int GROUP_M = 8>
+//
+// Tuned configuration (Mars 64-lane warp, 16x16x16 BF16 MMA):
+//   block 256x128, BK=32, PAD=4, warp tile 64x32, 16 warps,
+//   double-buffered shared memory, register-staged global loads,
+//   L2 block swizzle GROUP_M=4, 4x 32-bit shared stores per 16B chunk.
+//
+// Template axes are the DeepJIT specialization dimension.
+template <int BM, int BN, int BK, int PAD, int WT_M, int WT_N, int GROUP_M>
 __device__ __forceinline__ void bf16_gemm_impl(const hpcc_bfloat16* __restrict__ a,
                                                const hpcc_bfloat16* __restrict__ b,
                                                hpcc_bfloat16* __restrict__ out,
@@ -26,8 +30,10 @@ __device__ __forceinline__ void bf16_gemm_impl(const hpcc_bfloat16* __restrict__
     constexpr int MF = WT_M / 16;
     constexpr int NF = WT_N / 16;
     constexpr int VEC = 8;
-    constexpr int NA = (BM * BK / VEC + THREADS - 1) / THREADS;
-    constexpr int NB = (BN * BK / VEC + THREADS - 1) / THREADS;
+    constexpr int CA = BM * BK / VEC;
+    constexpr int CB = BN * BK / VEC;
+    constexpr int NA = (CA + THREADS - 1) / THREADS;
+    constexpr int NB = (CB + THREADS - 1) / THREADS;
 
     const int num_n = N / BN;
     const int pid = blockIdx.x;
@@ -63,7 +69,7 @@ __device__ __forceinline__ void bf16_gemm_impl(const hpcc_bfloat16* __restrict__
         #pragma unroll
         for (int l = 0; l < NA; ++l) {
             const int idx = tid + l * THREADS;
-            if (idx < BM * BK / VEC) {
+            if (idx < CA) {
                 const int r = idx / (BK / VEC);
                 const int c = (idx % (BK / VEC)) * VEC;
                 ra[l] = *reinterpret_cast<const uint4*>(ga + static_cast<size_t>(r) * K + kb + c);
@@ -72,7 +78,7 @@ __device__ __forceinline__ void bf16_gemm_impl(const hpcc_bfloat16* __restrict__
         #pragma unroll
         for (int l = 0; l < NB; ++l) {
             const int idx = tid + l * THREADS;
-            if (idx < BN * BK / VEC) {
+            if (idx < CB) {
                 const int r = idx / (BK / VEC);
                 const int c = (idx % (BK / VEC)) * VEC;
                 rb[l] = *reinterpret_cast<const uint4*>(gb + static_cast<size_t>(r) * K + kb + c);
@@ -83,19 +89,23 @@ __device__ __forceinline__ void bf16_gemm_impl(const hpcc_bfloat16* __restrict__
         #pragma unroll
         for (int l = 0; l < NA; ++l) {
             const int idx = tid + l * THREADS;
-            if (idx < BM * BK / VEC) {
+            if (idx < CA) {
                 const int r = idx / (BK / VEC);
                 const int c = (idx % (BK / VEC)) * VEC;
-                *reinterpret_cast<uint4*>(&sa[s][r * (BK + PAD) + c]) = ra[l];
+                unsigned int* p = reinterpret_cast<unsigned int*>(&sa[s][r * (BK + PAD) + c]);
+                const unsigned int* q = reinterpret_cast<const unsigned int*>(&ra[l]);
+                p[0] = q[0]; p[1] = q[1]; p[2] = q[2]; p[3] = q[3];
             }
         }
         #pragma unroll
         for (int l = 0; l < NB; ++l) {
             const int idx = tid + l * THREADS;
-            if (idx < BN * BK / VEC) {
+            if (idx < CB) {
                 const int r = idx / (BK / VEC);
                 const int c = (idx % (BK / VEC)) * VEC;
-                *reinterpret_cast<uint4*>(&sb[s][r * (BK + PAD) + c]) = rb[l];
+                unsigned int* p = reinterpret_cast<unsigned int*>(&sb[s][r * (BK + PAD) + c]);
+                const unsigned int* q = reinterpret_cast<const unsigned int*>(&rb[l]);
+                p[0] = q[0]; p[1] = q[1]; p[2] = q[2]; p[3] = q[3];
             }
         }
     };

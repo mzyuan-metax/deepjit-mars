@@ -1,0 +1,35 @@
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+
+// Unique-value pattern; dump shared to find exactly where each source lands.
+extern "C" __global__ void idx_stride40(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * 40];
+    const int tid = threadIdx.x;
+    for (int l = 0; l < 2; ++l) {
+        const int idx = tid + l * 256;
+        if (idx < 512) {
+            const int r = idx >> 2;
+            const int c = (idx & 3) << 3;
+            __builtin_htc_ldg_b128_bsm(&sa[r * 40 + c],
+                                       const_cast<unsigned short*>(in) + (size_t)r * 32 + c,
+                                       0, -1, true, true, false, true);
+        }
+    }
+    __builtin_htc_arrive(64);
+    __syncthreads();
+    for (int i = tid; i < 128 * 40; i += 256) raw[i] = sa[i];
+}
+extern "C" __global__ void idx_rows(const unsigned short* in, unsigned short* raw) {
+    // 1 row only, stride 40, 4 threads
+    __shared__ unsigned short sa[40];
+    const int tid = threadIdx.x;
+    if (tid < 4) {
+        const int c = tid * 8;
+        __builtin_htc_ldg_b128_bsm(&sa[c], const_cast<unsigned short*>(in) + c,
+                                   0, -1, true, true, false, true);
+    }
+    __builtin_htc_arrive(64);
+    __syncthreads();
+    if (tid < 40) raw[tid] = sa[tid];
+}

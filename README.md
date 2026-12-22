@@ -36,7 +36,9 @@ g++ -std=c++20 -O2 -DDJ_DISABLE_GIL=1 \
 ./tests/bench_deepjit_gemm    # BF16 GEMM 多形状正确性 + 性能
 ```
 
-真机验证记录：vector add PASS；BF16 GEMM maxdiff 0.015625（BF16 精度级）；冷编译 ~1.1 s，磁盘缓存命中 ~1.4 ms，内存缓存命中 ~50 µs。
+真机验证记录：vector add PASS；BF16 GEMM maxdiff 0.015625（BF16 精度级）；冷编译 ~1.1–1.3 s，磁盘缓存命中 ~1.4 ms，内存缓存命中 ~50 µs。
+
+BF16 GEMM 调优后 4096³ 约 99.5 TFLOPS、8192³ 约 103 TFLOPS（同机型 BF16 MMA 指令峰值约 239 TFLOPS）；形状特化：方阵 256x128x32（warp 64x32，16 warps，PAD=4，4x32-bit 共享写），高 K 形状 128x256x32（warp 64x64，GROUP_M=8）。
 
 ## 运行
 
@@ -53,6 +55,7 @@ jit->launch(kernel, {.num_smem_bytes = 0,
 
 - 版本：`deepjit0.1.0-hpcc3.10.2.6`
 - 分支：`main` + 版本分支；标签 `v0.1.0`
+- v0.1.0 之后更新：BF16 GEMM 深度调优（4096³ 42.6 → 99.5 TFLOPS）、形状特化、CPU 侧 PAD=4 4x32-bit 共享写优化、硬件 async copy 地址缺陷记录（见 AGENTS.md 已知限制）
 
 ## 免责声明
 

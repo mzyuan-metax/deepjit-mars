@@ -1,0 +1,28 @@
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+
+// p2_X: stage0 + stage1 both issued (16 copies each); arrive(64+X).
+// Test whether "64+X" counts copies (gvmcnt) and how many are needed for stage0 ready.
+template <int X>
+__device__ __forceinline__ void probe2(float* out, const float* in) {
+    __shared__ float smem[2][64];
+    const int tid = threadIdx.x;
+    if (tid < 16) {
+        __builtin_htc_ldg_b128_bsm(&smem[0][tid * 4], const_cast<float*>(&in[tid * 4]),
+                                   0, -1, true, true, false, true);
+        __builtin_htc_ldg_b128_bsm(&smem[1][tid * 4], const_cast<float*>(&in[64 + tid * 4]),
+                                   0, -1, true, true, false, true);
+    }
+    __builtin_htc_arrive(64 + X);
+    __syncthreads();
+    if (tid < 64) out[tid] = smem[0][tid];
+    __builtin_htc_arrive(64);
+    __syncthreads();
+    if (tid < 64) out[64 + tid] = smem[1][tid];
+}
+
+#define DEF(NM, X) extern "C" __global__ void NM(float* out, const float* in) { probe2<X>(out, in); }
+DEF(q_0, 0) DEF(q_1, 1) DEF(q_2, 2) DEF(q_3, 3) DEF(q_4, 4)
+DEF(q_8, 8) DEF(q_12, 12) DEF(q_15, 15) DEF(q_16, 16) DEF(q_17, 17)
+DEF(q_24, 24) DEF(q_31, 31) DEF(q_32, 32) DEF(q_33, 33) DEF(q_48, 48) DEF(q_63, 63) DEF(q_64, 64)

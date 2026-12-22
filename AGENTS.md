@@ -29,10 +29,16 @@ Mars HTHPCC SDK：`/opt/hpcc`；`htcc`：`/opt/hpcc/htgpu_llvm/bin/htcc`；`-off
 
 - vector add PASS；BF16 GEMM maxdiff 0.015625
 - 冷编译 ~1.1 s → 磁盘缓存命中 ~1.4 ms（~875×）→ 内存缓存命中 ~50 µs
-- BF16 GEMM 调优：128×128×32，16 warps，warp tile 32×32，pad2，寄存器预取，L2 swizzle；4096³ 52.2 TFLOPS（+22.6% vs 调优前），4096×4096×14336 52.1 TFLOPS（+33.3%）
+- BF16 GEMM 调优（最终）：方阵 256×128×32、warp 64×32、16 warps、PAD=4、4×32-bit 共享写、GROUP_M=4；高 K 形状 128×256×32、warp 64×64、GROUP_M=8；寄存器预取 + 双缓冲。
+  - 4096³ 99.5 TFLOPS（相对初始 42.6 +134%）；8192³ 103.0；4096×4096×14336 81.2；2048×7168×2048 89.7。
+  - 同机型 BF16 MMA 指令峰值 239 TFLOPS（mma_perf），hcBLAS 194.5、hctlassEx 193.7、hcTriton 84.9 @4096³。
 
 ## 6. 已知限制
 
 - 上游 CUDA/Ascend 后端的编译期校验逻辑未在 Mars 上完整复现（nvcc/clang 专属项已裁剪）
 - hc_runtime 无 kernel 枚举 API；多 kernel 源需调用方保证 tag==函数名
-- 未做 cp.async 异步拷贝；与 MMA 峰值（239 TFLOPS BF16）仍有差距
+- 未采用硬件 async copy（`__builtin_htc_ldg_b128_bsm`）：实测目标 shared 行 stride ≠ 源 global 行 stride 时源侧按目标 stride 取址出错（带 padding 的拷贝错位），仅 PAD=0 正确；当前用寄存器预取替代
+- 对齐约束：bsm 16B 目标需 16B 对齐；PAD 取奇数触发 Memory Violation(0x4)，必须取偶数
+- `__builtin_htc_arrive(64+X)`：等待全部 async 完成需用 `arrive(64)`，X≥1 时不再等待
+- 64 KiB smem 上限；warp 数上限 16（32 warps launch 报错 9）
+- 与 MMA 峰值 239 TFLOPS 的差距（约 41%）来自未向量化输出写、未多级深流水、无 async copy

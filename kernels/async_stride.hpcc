@@ -1,0 +1,24 @@
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+
+template <int STRIDE>
+__device__ __forceinline__ void scopy(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * STRIDE];
+    const int tid = threadIdx.x;
+    for (int l = 0; l < 2; ++l) {
+        const int idx = tid + l * 256;
+        if (idx < 512) {
+            const int r = idx >> 2;
+            const int c = (idx & 3) << 3;
+            __builtin_htc_ldg_b128_bsm(&sa[r * STRIDE + c],
+                                       const_cast<unsigned short*>(in) + (size_t)r * 32 + c,
+                                       0, -1, true, true, false, true);
+        }
+    }
+    __builtin_htc_arrive(64);
+    __syncthreads();
+    for (int idx = tid; idx < 128 * STRIDE; idx += 256) raw[idx] = sa[idx];
+}
+#define DEFS(S) extern "C" __global__ void s_##S(const unsigned short* in, unsigned short* raw) { scopy<S>(in, raw); }
+DEFS(32) DEFS(34) DEFS(36) DEFS(40) DEFS(48) DEFS(64)

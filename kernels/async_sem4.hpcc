@@ -1,0 +1,25 @@
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+
+// Pipeline probe: 3 stages of 16 copies each (threads<16), consume stage0,
+// stage1, stage2 in order with arrive(64 + X) between stages.
+template <int X>
+__device__ __forceinline__ void pipe3(float* out, const float* in) {
+    __shared__ float smem[3][64];
+    const int tid = threadIdx.x;
+    if (tid < 16) {
+        for (int st = 0; st < 3; ++st)
+            __builtin_htc_ldg_b128_bsm(&smem[st][tid * 4], const_cast<float*>(&in[st*64 + tid*4]),
+                                       0, -1, true, true, false, true);
+    }
+    for (int st = 0; st < 3; ++st) {
+        __builtin_htc_arrive(64 + X);
+        __syncthreads();
+        if (tid < 64) out[st*64 + tid] = smem[st][tid];
+        __syncthreads();
+    }
+}
+
+#define DEF(NM, X) extern "C" __global__ void NM(float* out, const float* in) { pipe3<X>(out, in); }
+DEF(r_0, 0) DEF(r_1, 1) DEF(r_2, 2) DEF(r_3, 3)

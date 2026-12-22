@@ -1,0 +1,57 @@
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+
+// Same padded copy (128x32 -> shared 128x40), 256 threads, 2 chunks/thread.
+// Vary the wait primitive.
+template <int MODE>
+__device__ __forceinline__ void pcopy(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * 40];
+    const int tid = threadIdx.x;
+    for (int l = 0; l < 2; ++l) {
+        const int idx = tid + l * 256;
+        if (idx < 512) {
+            const int r = idx >> 2;
+            const int c = (idx & 3) << 3;
+            __builtin_htc_ldg_b128_bsm(&sa[r * 40 + c],
+                                       const_cast<unsigned short*>(in) + (size_t)r * 32 + c,
+                                       0, -1, true, true, false, true);
+        }
+    }
+    if constexpr (MODE == 0) { __builtin_htc_arrive(64); __syncthreads(); }
+    else if constexpr (MODE == 1) { __builtin_htc_arrive(4096); __syncthreads(); }
+    else if constexpr (MODE == 2) { __builtin_htc_arrive(4096 + 128); __syncthreads(); }
+    else if constexpr (MODE == 3) { __builtin_htc_arrive(4096 + 256); __syncthreads(); }
+    else if constexpr (MODE == 4) { __builtin_htc_arrive(64 + 512); __syncthreads(); }
+    else if constexpr (MODE == 5) { __builtin_htc_arrive(4096); __builtin_htc_barrier_inst(); }
+    else if constexpr (MODE == 6) { __builtin_htc_arrive(64); __builtin_htc_arrive(64); __syncthreads(); }
+    else if constexpr (MODE == 7) {
+        __builtin_htc_arrive(4096);
+        __builtin_htc_arrive(64);
+        __syncthreads();
+    }
+    for (int idx = tid; idx < 128 * 40; idx += 256) raw[idx] = sa[idx];
+}
+
+// Clean full-row copy with no padding, 256 threads.
+template <int MODE>
+__device__ __forceinline__ void ccopy(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * 32];
+    const int tid = threadIdx.x;
+    for (int l = 0; l < 2; ++l) {
+        const int idx = tid + l * 256;
+        const int r = idx >> 2;
+        const int c = (idx & 3) << 3;
+        __builtin_htc_ldg_b128_bsm(&sa[r * 32 + c],
+                                   const_cast<unsigned short*>(in) + (size_t)r * 32 + c,
+                                   0, -1, true, true, false, true);
+    }
+    if constexpr (MODE == 0) { __builtin_htc_arrive(64); __syncthreads(); }
+    else if constexpr (MODE == 1) { __builtin_htc_arrive(4096); __syncthreads(); }
+    for (int idx = tid; idx < 128 * 32; idx += 256) raw[idx] = sa[idx];
+}
+
+#define DEFP(M) extern "C" __global__ void p_##M(const unsigned short* in, unsigned short* raw) { pcopy<M>(in, raw); }
+#define DEFC(M) extern "C" __global__ void c_##M(const unsigned short* in, unsigned short* raw) { ccopy<M>(in, raw); }
+DEFP(0) DEFP(1) DEFP(2) DEFP(3) DEFP(4) DEFP(5) DEFP(6) DEFP(7)
+DEFC(0) DEFC(1)

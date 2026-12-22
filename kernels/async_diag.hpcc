@@ -1,0 +1,96 @@
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+
+// E1: shared stride 40, global stride 32 (baseline; observed wrong: reads global at r*40)
+extern "C" __global__ void e1(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * 40];
+    const int tid = threadIdx.x;
+    for (int l = 0; l < 2; ++l) {
+        const int idx = tid + l * 256;
+        if (idx < 512) {
+            const int r = idx >> 2, c = (idx & 3) << 3;
+            __builtin_htc_ldg_b128_bsm(&sa[r * 40 + c], const_cast<unsigned short*>(in) + (size_t)r * 32 + c,
+                                       0, -1, true, true, false, true);
+        }
+    }
+    __builtin_htc_arrive(64); __syncthreads();
+    for (int i = tid; i < 128 * 40; i += 256) raw[i] = sa[i];
+}
+// E2: shared stride 32, global stride 40
+extern "C" __global__ void e2(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * 32];
+    const int tid = threadIdx.x;
+    for (int l = 0; l < 2; ++l) {
+        const int idx = tid + l * 256;
+        if (idx < 512) {
+            const int r = idx >> 2, c = (idx & 3) << 3;
+            __builtin_htc_ldg_b128_bsm(&sa[r * 32 + c], const_cast<unsigned short*>(in) + (size_t)r * 40 + c,
+                                       0, -1, true, true, false, true);
+        }
+    }
+    __builtin_htc_arrive(64); __syncthreads();
+    for (int i = tid; i < 128 * 32; i += 256) raw[i] = sa[i];
+}
+// E3: same as E1 but Ret0=true
+extern "C" __global__ void e3(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * 40];
+    const int tid = threadIdx.x;
+    for (int l = 0; l < 2; ++l) {
+        const int idx = tid + l * 256;
+        if (idx < 512) {
+            const int r = idx >> 2, c = (idx & 3) << 3;
+            __builtin_htc_ldg_b128_bsm(&sa[r * 40 + c], const_cast<unsigned short*>(in) + (size_t)r * 32 + c,
+                                       0, -1, true, true, false, true);
+        }
+    }
+    __builtin_htc_arrive(64); __syncthreads();
+    for (int i = tid; i < 128 * 40; i += 256) raw[i] = sa[i];
+}
+// E4: E1 with flags (true,false,false,true)
+extern "C" __global__ void e4(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * 40];
+    const int tid = threadIdx.x;
+    for (int l = 0; l < 2; ++l) {
+        const int idx = tid + l * 256;
+        if (idx < 512) {
+            const int r = idx >> 2, c = (idx & 3) << 3;
+            __builtin_htc_ldg_b128_bsm(&sa[r * 40 + c], const_cast<unsigned short*>(in) + (size_t)r * 32 + c,
+                                       0, -1, true, false, false, false);
+        }
+    }
+    __builtin_htc_arrive(64); __syncthreads();
+    for (int i = tid; i < 128 * 40; i += 256) raw[i] = sa[i];
+}
+// E5: E1 but shared address derived through a volatile pointer to defeat CSE
+extern "C" __global__ void e5(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * 40];
+    unsigned short* volatile psa = sa;
+    const int tid = threadIdx.x;
+    for (int l = 0; l < 2; ++l) {
+        const int idx = tid + l * 256;
+        if (idx < 512) {
+            const int r = idx >> 2, c = (idx & 3) << 3;
+            unsigned short* d = psa + (r * 40 + c);
+            unsigned short* s = const_cast<unsigned short*>(in) + (size_t)r * 32 + c;
+            __builtin_htc_ldg_b128_bsm(d, s, 0, -1, true, true, false, true);
+        }
+    }
+    __builtin_htc_arrive(64); __syncthreads();
+    for (int i = tid; i < 128 * 40; i += 256) raw[i] = sa[i];
+}
+// E6: shared stride 40 via runtime arg
+extern "C" __global__ void e6(const unsigned short* in, unsigned short* raw, int stride) {
+    __shared__ unsigned short sa[128 * 40];
+    const int tid = threadIdx.x;
+    for (int l = 0; l < 2; ++l) {
+        const int idx = tid + l * 256;
+        if (idx < 512) {
+            const int r = idx >> 2, c = (idx & 3) << 3;
+            __builtin_htc_ldg_b128_bsm(&sa[r * stride + c], const_cast<unsigned short*>(in) + (size_t)r * 32 + c,
+                                       0, -1, true, true, false, true);
+        }
+    }
+    __builtin_htc_arrive(64); __syncthreads();
+    for (int i = tid; i < 128 * stride; i += 256) raw[i] = sa[i];
+}

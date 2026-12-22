@@ -1,0 +1,18 @@
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+
+// Single 16B async copy: dest offset = doff elements (runtime), src offset = soff elements (runtime).
+extern "C" __global__ void copy_xy(const unsigned short* in, unsigned short* out, int doff, int soff) {
+    __shared__ unsigned short sa[4096];
+    const int tid = threadIdx.x;
+    for (int i = tid; i < 4096; i += blockDim.x) sa[i] = 0xFFFF;
+    __syncthreads();
+    if (tid == 0) {
+        __builtin_htc_ldg_b128_bsm(&sa[doff], const_cast<unsigned short*>(in) + soff,
+                                   0, -1, true, true, false, true);
+    }
+    __builtin_htc_arrive(64);
+    __syncthreads();
+    for (int i = tid; i < 64; i += blockDim.x) out[i] = sa[i];
+}

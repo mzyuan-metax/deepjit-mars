@@ -1,0 +1,20 @@
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+
+// Dump 8KB of shared to find where a single 16B async copy lands for various
+// destination offsets. Use a dynamic-ish offset from a kernel arg to avoid
+// constant folding in the compiler.
+extern "C" __global__ void one_copy(const unsigned int* in, unsigned int* out, int byteoff) {
+    __shared__ unsigned char smem[8192];
+    const int tid = threadIdx.x;
+    for (int i = tid; i < 8192; i += blockDim.x) smem[i] = 0;
+    __syncthreads();
+    if (tid == 0) {
+        __builtin_htc_ldg_b128_bsm(smem + byteoff, const_cast<unsigned int*>(in),
+                                   0, -1, true, true, false, true);
+    }
+    __builtin_htc_arrive(64);
+    __syncthreads();
+    for (int i = tid; i < 2048; i += blockDim.x) out[i] = reinterpret_cast<unsigned int*>(smem)[i];
+}

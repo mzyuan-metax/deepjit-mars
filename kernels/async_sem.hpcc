@@ -1,0 +1,39 @@
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+
+// Probe the synchronization semantics of __builtin_htc_ldg_b128_bsm.
+template <int MODE>
+__device__ __forceinline__ void probe(float* out, const float* in) {
+    __shared__ float smem[64];
+    const int tid = threadIdx.x;
+    const int lane = tid % 64;
+    // each lane copies 16 bytes (4 floats) if tid < 16
+    if (tid < 16) {
+        __builtin_htc_ldg_b128_bsm(&smem[tid * 4], const_cast<float*>(&in[tid * 4]),
+                                   0, -1, true, true, false, true);
+    }
+    if constexpr (MODE == 1) {
+        __syncthreads();
+    } else if constexpr (MODE == 2) {
+        __builtin_htc_arrive(64);
+        __syncthreads();
+    } else if constexpr (MODE == 3) {
+        __builtin_htc_arrive(64 + 16);
+        __syncthreads();
+    } else if constexpr (MODE == 4) {
+        __builtin_htc_arrive(4096);
+        __builtin_htc_barrier_inst();
+    } else if constexpr (MODE == 5) {
+        __builtin_htc_arrive(4096 + 128);
+        __builtin_htc_barrier_inst();
+    } else if constexpr (MODE == 6) {
+        __builtin_htc_arrive(4096);
+        __syncthreads();
+    }
+    if (tid < 64) out[tid] = smem[tid];
+}
+
+#define DEF(NM, MD) \
+extern "C" __global__ void NM(float* out, const float* in) { probe<MD>(out, in); }
+DEF(p0,0) DEF(p1,1) DEF(p2,2) DEF(p3,3) DEF(p4,4) DEF(p5,5) DEF(p6,6)

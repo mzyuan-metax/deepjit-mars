@@ -1,0 +1,70 @@
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+
+// F1: hctlass-style: shared dest offset passed with big strides; src computed
+// from a per-stage base pointer stored separately.
+extern "C" __global__ void f1(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * 40];
+    const int tid = threadIdx.x;
+    for (int l = 0; l < 2; ++l) {
+        const int idx = tid + l * 256;
+        if (idx < 512) {
+            const int r = idx >> 2, c = (idx & 3) << 3;
+            const unsigned short* srow = in + (size_t)r * 32;
+            unsigned short* drow = sa + r * 40;
+            __builtin_htc_ldg_b128_bsm(drow + c, const_cast<unsigned short*>(srow) + c,
+                                       0, -1, true, true, false, true);
+        }
+    }
+    __builtin_htc_arrive(64); __syncthreads();
+    for (int i = tid; i < 128 * 40; i += 256) raw[i] = sa[i];
+}
+// F2: same but use 3rd arg for global offset: dst=sa base + c, src=in, offset=r*32+c
+extern "C" __global__ void f2(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * 40];
+    const int tid = threadIdx.x;
+    for (int l = 0; l < 2; ++l) {
+        const int idx = tid + l * 256;
+        if (idx < 512) {
+            const int r = idx >> 2, c = (idx & 3) << 3;
+            __builtin_htc_ldg_b128_bsm(&sa[r * 40 + c], const_cast<unsigned short*>(in),
+                                       0, -1, true, true, false, true);
+        }
+    }
+    __builtin_htc_arrive(64); __syncthreads();
+    for (int i = tid; i < 128 * 40; i += 256) raw[i] = sa[i];
+}
+// F3: use vector load/store (no async builtin) to validate 16B copies with pad
+extern "C" __global__ void f3(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * 40];
+    const int tid = threadIdx.x;
+    for (int l = 0; l < 2; ++l) {
+        const int idx = tid + l * 256;
+        if (idx < 512) {
+            const int r = idx >> 2, c = (idx & 3) << 3;
+            *reinterpret_cast<uint4*>(&sa[r * 40 + c]) =
+                *reinterpret_cast<const uint4*>(in + (size_t)r * 32 + c);
+        }
+    }
+    __syncthreads();
+    for (int i = tid; i < 128 * 40; i += 256) raw[i] = sa[i];
+}
+// F4: hctlass predicator signature
+extern "C" __global__ void f4(const unsigned short* in, unsigned short* raw) {
+    __shared__ unsigned short sa[128 * 40];
+    const int tid = threadIdx.x;
+    for (int l = 0; l < 2; ++l) {
+        const int idx = tid + l * 256;
+        if (idx < 512) {
+            const int r = idx >> 2, c = (idx & 3) << 3;
+            const int pred = (idx < 512);
+            __builtin_htc_ldg_b128_bsm_predicator(&sa[r * 40 + c],
+                                                  const_cast<unsigned short*>(in) + (size_t)r * 32 + c,
+                                                  0, true, true, false, true,
+                                                  pred, 1, HPCC_ICMP_EQ);
+        }
+    }
+    __builtin_htc_arrive(64); __syncthreads();
+    for (int i = tid; i < 128 * 40; i += 256) raw[i] = sa[i];
+}
