@@ -5,23 +5,34 @@
 
 ## 1. BF16 GEMM 对比（A@B^T，hcBLAS=100%）
 
-| 形状 (M×N×K) | hcBLAS (基准) | hctlassEx BF16 | hcTriton | TileLang | TileOps | DeepGEMM 原生 | DeepGEMM(DeepJIT 版) |
-|---|---|---|---|---|---|---|---|
-| 512³ | 23.1 (100%) | 14.5 (62.8%) | 13.7 (59.3%) | 5.0 (21.6%) | 7.9 (34.2%) | 5.2 (22.5%) | 7.0 (30.3%) |
-| 1024³ | 88.9 (100%) | 84.0 (94.5%) | 31.3 (35.2%) | 22.1 (24.9%) | 33.5 (37.7%) | 30.1 (33.9%) | 33.5 (37.7%) |
-| 2048³ | 129.2 (100%) | 130.0 (100.6%) | 68.1 (52.7%) | 30.1 (23.3%) | 73.3 (56.7%) | 117.7 (91.1%) | 61.7 (47.8%) |
-| 4096³ | 194.5 (100%) | 193.7 (99.6%) | 84.9 (43.7%) | 39.4 (20.3%) | 96.5 (49.6%) | **176.1 (90.5%)** | **101.4 (52.1%)** |
-| 4096×4096×14336 | 198.1 (100%) | 202.2 (102.1%) | 88.7 (44.8%) | 34.4 (17.4%) | —（b 形状限制） | **194.9 (98.4%)** | 80.6 (40.7%) |
-| 2048×7168×2048 | 166.5 (100%) | 173.3 (104.1%) | 79.9 (48.0%) | 39.3 (23.6%) | —（b 形状限制） | **161.1 (96.8%)** | **89.5 (53.8%)** |
-| 8192³ | 225.1 (100%) | 202.3 (89.9%) | 88.6 (39.4%) | 40.3 (17.9%) | 93.4 (41.5%) | **215.2 (95.6%)** | 103.6 (46.0%) |
+| 形状 (M×N×K) | hcBLAS (基准) | hctlassEx BF16 | hcTriton | TileLang | DeepGEMM 原生 | DeepGEMM(DeepJIT 版) |
+|---|---|---|---|---|---|---|
+| 512³ | 23.1 (100%) | 14.5 (62.8%) | 13.7 (59.3%) | 5.0 (21.6%) | 5.2 (22.5%) | 7.0 (30.3%) |
+| 1024³ | 88.9 (100%) | 84.0 (94.5%) | 31.3 (35.2%) | 22.1 (24.9%) | 30.1 (33.9%) | 33.5 (37.7%) |
+| 2048³ | 129.2 (100%) | 130.0 (100.6%) | 68.1 (52.7%) | 30.1 (23.3%) | 117.7 (91.1%) | 61.7 (47.8%) |
+| 4096³ | 194.5 (100%) | 193.7 (99.6%) | 84.9 (43.7%) | 39.4 (20.3%) | **176.1 (90.5%)** | **101.4 (52.1%)** |
+| 4096×4096×14336 | 198.1 (100%) | 202.2 (102.1%) | 88.7 (44.8%) | 34.4 (17.4%) | **194.9 (98.4%)** | 80.6 (40.7%) |
+| 2048×7168×2048 | 166.5 (100%) | 173.3 (104.1%) | 79.9 (48.0%) | 39.3 (23.6%) | **161.1 (96.8%)** | **89.5 (53.8%)** |
+| 8192³ | 225.1 (100%) | 202.3 (89.9%) | 88.6 (39.4%) | 40.3 (17.9%) | **215.2 (95.6%)** | 103.6 (46.0%) |
 
-**几何平均（有效 7 形状 / TileOps 5 形状）**：hctlassEx 92.2% · hcTriton 45.6% · TileLang 21.1% · **TileOps 43.2%**（5 形状：34.2/37.7/56.7/49.6/41.5）· DeepGEMM 原生 **66.5%**（7 形状）· DeepGEMM(DeepJIT 版) 43.3%。
+**几何平均（7 形状）**：hctlassEx 92.2% · DeepGEMM 原生 **66.5%** · hcTriton 45.6% · DeepGEMM(DeepJIT 版) 43.3% · TileLang 21.1%。
 
 > - **DeepGEMM 原生** = deep-gemm-mars v0.5.0 的 `bf16_gemm_nt`（执行层为 `torch.matmul` = hcBLAS），故其 90–98% hcBLAS 的结果即“hcBLAS 路径 + Python 包装开销”（4096³ 0.7807 ms vs hcBLAS 0.7067 ms）
 > - **DeepGEMM(DeepJIT 版)** = 同一 API 经 `deep_jit` 扩展走 JIT HPCC kernel（`backend='deepjit'`）
-> - TileOps = `tileops.gemm.GEMMFwdOp`（1.0.0+mars）：4096³ 96.5 TFLOPS，`b` 布局为 (K,N)，不支持 N≠K 形状；注意测量时输出 maxdiff 较大（其 kernel 对 bf16 的精度/布局与本表 hcBLAS 参考不同，数值仅供参考）
 > - TileLang = `examples/gemm/example_gemm.py` 的 BF16 变体（5 配置扫描最优，block 128×128×32, num_stages=3）
 > - hctlassEx = `FusedMoeGEMM` 单专家（topk=1）稠密 BF16 代理（其 `ScaledGEMM` 无 BF16 入口）
+
+### 为什么 DeepGEMM 原生明显高于 DeepJIT 版？
+
+**两者不是同一执行路径**：
+
+1. **原生版不是 JIT kernel**：deep-gemm-mars v0.5.0 是纯 Python API 层（无 JIT、无 native 扩展），`bf16_gemm_nt` 直接调用 `torch.matmul` = **hcBLAS 厂商库**。因此它本质上是「hcBLAS 路径 + Python 包装开销」，4096³ 0.7807 ms vs hcBLAS 0.7067 ms（包装开销约 0.074 ms ≈ 10%），故为 90.5% hcBLAS；形状越大包装占比越小（8192³ 95.6%、14336 形状 98.4%），小形状被包装拖累（512³ 仅 22.5%）。
+2. **DeepJIT 版是自研 kernel**：同一 API 经 `deep_jit` 扩展走 htcc 编译的 wmma BF16 kernel（256×128×32、16 warps、PAD=4、4×32-bit 共享写、寄存器预取、向量化 epilogue），4096³ 101.4 TFLOPS = 52.1% hcBLAS（纯 sweep 峰值 109.3，完整路径含形状分发与 JIT 查找 101.4）。
+3. **差距（约 1.7–1.9×）在 kernel 微架构，不在 JIT 运行时**：
+   - hcBLAS/hctlass 用 128×128×64 多级流水 + 跨 warp 预载 + cute 布局；自研受 wmma 16×16×16 指令与 2-stage 寄存器预取限制（试过 4-stage/BK=64 反而更慢：32.1/18.0 TFLOPS）
+   - 无硬件 async copy：`__builtin_htc_ldg_b128_bsm` 在 stride 不等时地址错位（带 pad 不可用），寄存器级 `load_global_async128` 可用但 107.4 TFLOPS 与 v18 持平
+   - 输出写仅部分向量化（v20 共享暂存 + 16B 写，+1.9%）
+4. **一句话**：原生版 = 厂商 BLAS 的代理，DeepJIT 版 = 我们用 JIT 基础设施手写的 kernel；前者接近 hcBLAS 是“应该的”，后者的价值在于**无厂商库依赖、可按形状特化、可 JIT 分发**，当前达到 hcBLAS 的 52%（4096³）、8192³ 46%、2048×7168×2048 53.8%。
 
 ## 2. 注意力算子对比（BF16，非因果，`b=1, h=16/32, d=128`，FLOPs = 4·b·s²·h·d）
 
@@ -32,12 +43,11 @@
 | FA3（flash_attn_3 3.0.0 厂商 wheel） | 61.6 | 94.8 | **121.2** | **124.3** |
 | hcTriton（朴素 online-softmax kernel） | 2.5 | 4.4 | 3.1 | 3.1 |
 | TileLang（MHA fwd example，block 64×64） | 5.9 | 7.1 | 7.2 | 7.2 |
-| TileOps（GQADenseFwdOp） | 不可用 | 不可用 | 不可用 | 不可用 |
 | fa2-DeepJIT（本仓 wmma kernel） | 6.1 | 7.6 | 7.7 | 7.7 |
 | fa3-DeepJIT（寄存器预取变体） | 6.1 | 7.6 | 7.7 | 7.7 |
 
 **结论与可行性说明**：
-1. **可行**：8 个候选中 7 个可在 Mars 上跑出数据；TileOps 的 GQA dense 内核要求 arch 89（本机报 80），`OpNotAvailableError: no implementation serves this call`，故标记不可用（其 `MHA`/`GQA paged` 同样按 arch 门控）。
+1. **可行**：7 个候选实现均可在 Mars 上跑出数据（TileOps 注意力按要求不再列入）。
 2. **原生/FA2/FA3 是注意力性能上限**：FA3 4096 序列 121–124 TFLOPS（达 BF16 MMA 峰值 239 的 52%），原生 SDPA 与 FA2 约 90（38%）。
 3. **hcTriton/TileLang/DeepJIT 的注意力实现都是朴素版本**（未做多级流水、warp 分区、shared 重用），只有 3–8 TFLOPS：
    - hcTriton：32 个 M 块各自重新加载全部 K/V，无 L2 复用，2.5–4.4
@@ -93,9 +103,9 @@
 
 ## 7. 结论
 
-1. **GEMM（4096³，hcBLAS=100%）**：hctlassEx 99.6% ≈ **DeepGEMM 原生 90.5%** > **DeepJIT 52.1%** > hcTriton 43.7% > TileLang 20.3%；TileOps 49.6%（5 形状几何均 43.2%）。
+1. **GEMM（4096³，hcBLAS=100%）**：hctlassEx 99.6% ≈ **DeepGEMM 原生 90.5%** > **DeepJIT 52.1%** > hcTriton 43.7% > TileLang 20.3%；TileOps GEMM 已移除。
 2. **DeepGEMM 两种形态共存**：原生版（torch 后端）接近 hcBLAS，DeepJIT 版为自研 JIT kernel（52.1%），两者 API 相同、由 `backend` 切换。
-3. **注意力**：FA3（124.3 TFLOPS，52% MMA 峰值）> FA2 ≈ 原生（~90） >> 自研朴素实现（hcTriton 3.1 / TileLang 7.2 / fa2-DeepJIT 7.7 / fa3-DeepJIT 7.7，均正确）。TileOps 注意力无 arch 89 内核，不可用。
+3. **注意力**：FA3（124.3 TFLOPS，52% MMA 峰值）> FA2 ≈ 原生（~90） >> 自研朴素实现（hcTriton 3.1 / TileLang 7.2 / fa2-DeepJIT 7.7 / fa3-DeepJIT 7.7，均正确）。（TileOps 注意力已按要求移除）
 4. 所有自研注意力实现都有 10 倍以上差距，主因是并行度（4 warps）与 K/V 重复加载，不是 wmma 指令限制。
 
 ## 8. 证据与复现
