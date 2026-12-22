@@ -1,0 +1,132 @@
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+namespace wmma = hthpcc::wmma;
+
+template <int BM, int BN, int BK, int PAD, bool DOUBLE>
+__device__ __forceinline__ void gemm_impl(const hpcc_bfloat16* __restrict__ a,
+                                          const hpcc_bfloat16* __restrict__ b,
+                                          hpcc_bfloat16* __restrict__ out,
+                                          int M, int N, int K) {
+    const int bm = blockIdx.y * BM;
+    const int bn = blockIdx.x * BN;
+    const int tid = threadIdx.x;
+    const int warp = tid / 64;
+    const int lane = tid % 64;
+    constexpr int WA = BM / 32;
+    constexpr int WB = BN / 64;
+    constexpr int MF = 32 / 16;
+    constexpr int NF = 64 / 16;
+    const int wm = warp / WB;
+    const int wn = warp % WB;
+
+    __shared__ hpcc_bfloat16 sa[2][BM * (BK + PAD)];
+    __shared__ hpcc_bfloat16 sb[2][BN * (BK + PAD)];
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[MF][NF];
+    #pragma unroll
+    for (int i = 0; i < MF; ++i)
+        #pragma unroll
+        for (int j = 0; j < NF; ++j)
+            wmma::fill_fragment(acc[i][j], 0.0f);
+
+    const unsigned short* ga = reinterpret_cast<const unsigned short*>(a + static_cast<size_t>(bm) * K);
+    const unsigned short* gb = reinterpret_cast<const unsigned short*>(b + static_cast<size_t>(bn) * K);
+
+    constexpr int VEC = 8;
+    const int nload_a = BM * BK / VEC;
+    const int nload_b = BN * BK / VEC;
+    auto load_stage = [&](int s, int kb) {
+        for (int idx = tid; idx < nload_a; idx += blockDim.x) {
+            const int r = idx / (BK / VEC);
+            const int c = (idx % (BK / VEC)) * VEC;
+            const uint4 v = *reinterpret_cast<const uint4*>(ga + static_cast<size_t>(r) * K + kb + c);
+            *reinterpret_cast<uint4*>(&sa[s][r * (BK + PAD) + c]) = v;
+        }
+        for (int idx = tid; idx < nload_b; idx += blockDim.x) {
+            const int r = idx / (BK / VEC);
+            const int c = (idx % (BK / VEC)) * VEC;
+            const uint4 v = *reinterpret_cast<const uint4*>(gb + static_cast<size_t>(r) * K + kb + c);
+            *reinterpret_cast<uint4*>(&sb[s][r * (BK + PAD) + c]) = v;
+        }
+    };
+
+    const int ktiles = K / BK;
+    if constexpr (DOUBLE) {
+        load_stage(0, 0);
+        __syncthreads();
+        for (int kt = 0; kt < ktiles; ++kt) {
+            const int s = kt & 1;
+            if (kt + 1 < ktiles) load_stage(s ^ 1, (kt + 1) * BK);
+            #pragma unroll
+            for (int kk = 0; kk < BK / 16; ++kk) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, hpcc_bfloat16, wmma::row_major> fa[MF];
+                #pragma unroll
+                for (int i = 0; i < MF; ++i)
+                    wmma::load_matrix_sync(fa[i], &sa[s][(wm * 32 + i * 16) * (BK + PAD) + kk * 16], BK + PAD);
+                #pragma unroll
+                for (int j = 0; j < NF; ++j) {
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, hpcc_bfloat16, wmma::col_major> fb;
+                    wmma::load_matrix_sync(fb, &sb[s][(wn * 64 + j * 16) * (BK + PAD) + kk * 16], BK + PAD);
+                    #pragma unroll
+                    for (int i = 0; i < MF; ++i)
+                        wmma::mma_sync(acc[i][j], fa[i], fb, acc[i][j]);
+                }
+            }
+            __syncthreads();
+        }
+    } else {
+        for (int kt = 0; kt < ktiles; ++kt) {
+            load_stage(0, kt * BK);
+            __syncthreads();
+            #pragma unroll
+            for (int kk = 0; kk < BK / 16; ++kk) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, hpcc_bfloat16, wmma::row_major> fa[MF];
+                #pragma unroll
+                for (int i = 0; i < MF; ++i)
+                    wmma::load_matrix_sync(fa[i], &sa[0][(wm * 32 + i * 16) * (BK + PAD) + kk * 16], BK + PAD);
+                #pragma unroll
+                for (int j = 0; j < NF; ++j) {
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, hpcc_bfloat16, wmma::col_major> fb;
+                    wmma::load_matrix_sync(fb, &sb[0][(wn * 64 + j * 16) * (BK + PAD) + kk * 16], BK + PAD);
+                    #pragma unroll
+                    for (int i = 0; i < MF; ++i)
+                        wmma::mma_sync(acc[i][j], fa[i], fb, acc[i][j]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    const int r0 = ((lane >> 4) << 2);
+    const int c0 = lane & 0xf;
+    #pragma unroll
+    for (int i = 0; i < MF; ++i)
+        #pragma unroll
+        for (int j = 0; j < NF; ++j) {
+            const int orow = bm + wm * 32 + i * 16 + r0;
+            const int ocol = bn + wn * 64 + j * 16 + c0;
+            hpcc_bfloat16* dst = out + static_cast<size_t>(orow) * N + ocol;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r)
+                dst[static_cast<size_t>(r) * N] = hpcc_bfloat16(acc[i][j].x[r]);
+        }
+}
+
+#define DEF(NAME, BM, BN, BK, PAD, DBL) \
+    extern "C" __global__ void NAME(const hpcc_bfloat16* a, const hpcc_bfloat16* b, hpcc_bfloat16* out, int M, int N, int K) { \
+        gemm_impl<BM, BN, BK, PAD, DBL>(a, b, out, M, N, K); }
+
+DEF(k_128_128_32_p8_d, 128, 128, 32, 8, true)
+DEF(k_128_128_32_p0_d, 128, 128, 32, 0, true)
+DEF(k_128_128_32_p8_s, 128, 128, 32, 8, false)
+DEF(k_128_128_16_p8_d, 128, 128, 16, 8, true)
+DEF(k_128_128_16_p8_s, 128, 128, 16, 8, false)
+DEF(k_256_128_16_p8_d, 256, 128, 16, 8, true)
+DEF(k_256_128_32_p8_d, 256, 128, 32, 8, true)
+DEF(k_128_256_16_p8_d, 128, 256, 16, 8, true)
+DEF(k_128_64_32_p8_d, 128, 64, 32, 8, true)
+DEF(k_64_64_32_p8_d, 64, 64, 32, 8, true)
+DEF(k_128_128_64_p0_s, 128, 128, 64, 0, false)
+DEF(k_128_128_48_p8_s, 128, 128, 48, 8, false)
+DEF(k_256_128_32_p8_s, 256, 128, 32, 8, false)

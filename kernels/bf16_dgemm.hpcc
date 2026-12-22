@@ -1,0 +1,107 @@
+#pragma once
+
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+
+namespace wmma = hthpcc::wmma;
+
+// A: M x K row-major bf16, B: N x K row-major bf16, out: M x N row-major bf16 (out = A @ B^T)
+// Block tile BM x BN, K step BK, double-buffered shared memory with padding.
+// 8 warps (512 threads), warp tile 32(M) x 64(N), 16x16x16 bf16 MMA.
+template <int BM, int BN, int BK, int PAD>
+__device__ __forceinline__ void bf16_gemm_nt_impl(const hpcc_bfloat16* __restrict__ a,
+                                                  const hpcc_bfloat16* __restrict__ b,
+                                                  hpcc_bfloat16* __restrict__ out,
+                                                  int M, int N, int K) {
+    const int bm = blockIdx.y * BM;
+    const int bn = blockIdx.x * BN;
+    const int tid = threadIdx.x;
+    const int warp = tid / 64;
+    const int lane = tid % 64;
+
+    constexpr int WA = BM / 32;   // warp rows
+    constexpr int WB = BN / 64;   // warp cols
+    constexpr int MF = 32 / 16;   // 2 fragments along M
+    constexpr int NF = 64 / 16;   // 4 fragments along N
+    const int wm = warp / WB;
+    const int wn = warp % WB;
+
+    __shared__ hpcc_bfloat16 sa[2][BM * (BK + PAD)];
+    __shared__ hpcc_bfloat16 sb[2][BN * (BK + PAD)];
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[MF][NF];
+    #pragma unroll
+    for (int i = 0; i < MF; ++i)
+        #pragma unroll
+        for (int j = 0; j < NF; ++j)
+            wmma::fill_fragment(acc[i][j], 0.0f);
+
+    const unsigned short* ga = reinterpret_cast<const unsigned short*>(a + static_cast<size_t>(bm) * K);
+    const unsigned short* gb = reinterpret_cast<const unsigned short*>(b + static_cast<size_t>(bn) * K);
+
+    constexpr int VEC = 8;  // bf16 elements per 16-byte load
+    const int nload_a = BM * BK / VEC;
+    const int nload_b = BN * BK / VEC;
+
+    auto load_stage = [&](int s, int kb) {
+        for (int idx = tid; idx < nload_a; idx += blockDim.x) {
+            const int r = idx / (BK / VEC);
+            const int c = (idx % (BK / VEC)) * VEC;
+            const uint4 v = *reinterpret_cast<const uint4*>(ga + static_cast<size_t>(r) * K + kb + c);
+            *reinterpret_cast<uint4*>(&sa[s][r * (BK + PAD) + c]) = v;
+        }
+        for (int idx = tid; idx < nload_b; idx += blockDim.x) {
+            const int r = idx / (BK / VEC);
+            const int c = (idx % (BK / VEC)) * VEC;
+            const uint4 v = *reinterpret_cast<const uint4*>(gb + static_cast<size_t>(r) * K + kb + c);
+            *reinterpret_cast<uint4*>(&sb[s][r * (BK + PAD) + c]) = v;
+        }
+    };
+
+    const int ktiles = K / BK;
+    load_stage(0, 0);
+    __syncthreads();
+    for (int kt = 0; kt < ktiles; ++kt) {
+        const int s = kt & 1;
+        if (kt + 1 < ktiles)
+            load_stage(s ^ 1, (kt + 1) * BK);
+        #pragma unroll
+        for (int kk = 0; kk < BK / 16; ++kk) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, hpcc_bfloat16, wmma::row_major> fa[MF];
+            #pragma unroll
+            for (int i = 0; i < MF; ++i)
+                wmma::load_matrix_sync(fa[i], &sa[s][(wm * 32 + i * 16) * (BK + PAD) + kk * 16], BK + PAD);
+            #pragma unroll
+            for (int j = 0; j < NF; ++j) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, hpcc_bfloat16, wmma::col_major> fb;
+                wmma::load_matrix_sync(fb, &sb[s][(wn * 64 + j * 16) * (BK + PAD) + kk * 16], BK + PAD);
+                #pragma unroll
+                for (int i = 0; i < MF; ++i)
+                    wmma::mma_sync(acc[i][j], fa[i], fb, acc[i][j]);
+            }
+        }
+        __syncthreads();
+    }
+
+    // Accumulator fragment layout: row = (lane >> 4) << 2, col = lane & 0xf,
+    // element r writes (row + r, col) for mem_row_major.
+    const int r0 = ((lane >> 4) << 2);
+    const int c0 = lane & 0xf;
+    #pragma unroll
+    for (int i = 0; i < MF; ++i)
+        #pragma unroll
+        for (int j = 0; j < NF; ++j) {
+            const int orow = bm + wm * 32 + i * 16 + r0;
+            const int ocol = bn + wn * 64 + j * 16 + c0;
+            hpcc_bfloat16* dst = out + static_cast<size_t>(orow) * N + ocol;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r)
+                dst[static_cast<size_t>(r) * N] = hpcc_bfloat16(acc[i][j].x[r]);
+        }
+}
+
+extern "C" __global__ void bf16_dgemm_nt(const hpcc_bfloat16* a, const hpcc_bfloat16* b,
+                                         hpcc_bfloat16* out, int M, int N, int K) {
+    bf16_gemm_nt_impl<128, 128, 32, 8>(a, b, out, M, N, K);
+}

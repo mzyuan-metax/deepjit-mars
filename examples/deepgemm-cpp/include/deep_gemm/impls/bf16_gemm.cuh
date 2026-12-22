@@ -1,0 +1,148 @@
+#pragma once
+
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+
+namespace deep_gemm {
+
+namespace wmma = hthpcc::wmma;
+
+// Mars BF16 GEMM implementation template (A: M x K row-major bf16,
+// B: N x K row-major bf16, out = A @ B^T: M x N row-major bf16).
+// Tunable template axes: block tile (BM,BN), K step (BK), shared-memory
+// padding (PAD), warp tile (WT_M,WT_N). 64-lane wave, 16x16x16 BF16 MMA.
+// Register-staged double-buffered global loads; 2 stages by default.
+template <int BM, int BN, int BK, int PAD, int WT_M, int WT_N, int GROUP_M = 8>
+__device__ __forceinline__ void bf16_gemm_impl(const hpcc_bfloat16* __restrict__ a,
+                                               const hpcc_bfloat16* __restrict__ b,
+                                               hpcc_bfloat16* __restrict__ out,
+                                               int M, int N, int K) {
+    constexpr int WARP = 64;
+    constexpr int NW_N = BN / WT_N;
+    constexpr int NW_M = BM / WT_M;
+    constexpr int NW = NW_M * NW_N;
+    constexpr int THREADS = NW * WARP;
+    constexpr int MF = WT_M / 16;
+    constexpr int NF = WT_N / 16;
+    constexpr int VEC = 8;
+    constexpr int NA = (BM * BK / VEC + THREADS - 1) / THREADS;
+    constexpr int NB = (BN * BK / VEC + THREADS - 1) / THREADS;
+
+    const int num_n = N / BN;
+    const int pid = blockIdx.x;
+    const int group_size = GROUP_M * num_n;
+    const int gid = pid / group_size;
+    const int first_m = gid * GROUP_M;
+    const int gm = min((M / BM) - first_m, GROUP_M);
+    const int pid_m = first_m + (pid % gm);
+    const int pid_n = (pid % group_size) / gm;
+    const int bm = pid_m * BM;
+    const int bn = pid_n * BN;
+    const int tid = threadIdx.x;
+    const int warp = tid / WARP;
+    const int lane = tid % WARP;
+    const int wm = warp / NW_N;
+    const int wn = warp % NW_N;
+
+    __shared__ hpcc_bfloat16 sa[2][BM * (BK + PAD)];
+    __shared__ hpcc_bfloat16 sb[2][BN * (BK + PAD)];
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[MF][NF];
+    #pragma unroll
+    for (int i = 0; i < MF; ++i)
+        #pragma unroll
+        for (int j = 0; j < NF; ++j)
+            wmma::fill_fragment(acc[i][j], 0.0f);
+
+    const unsigned short* ga = reinterpret_cast<const unsigned short*>(a + static_cast<size_t>(bm) * K);
+    const unsigned short* gb = reinterpret_cast<const unsigned short*>(b + static_cast<size_t>(bn) * K);
+
+    uint4 ra[NA], rb[NB];
+    auto issue_load = [&](int kb) {
+        #pragma unroll
+        for (int l = 0; l < NA; ++l) {
+            const int idx = tid + l * THREADS;
+            if (idx < BM * BK / VEC) {
+                const int r = idx / (BK / VEC);
+                const int c = (idx % (BK / VEC)) * VEC;
+                ra[l] = *reinterpret_cast<const uint4*>(ga + static_cast<size_t>(r) * K + kb + c);
+            }
+        }
+        #pragma unroll
+        for (int l = 0; l < NB; ++l) {
+            const int idx = tid + l * THREADS;
+            if (idx < BN * BK / VEC) {
+                const int r = idx / (BK / VEC);
+                const int c = (idx % (BK / VEC)) * VEC;
+                rb[l] = *reinterpret_cast<const uint4*>(gb + static_cast<size_t>(r) * K + kb + c);
+            }
+        }
+    };
+    auto commit_stage = [&](int s) {
+        #pragma unroll
+        for (int l = 0; l < NA; ++l) {
+            const int idx = tid + l * THREADS;
+            if (idx < BM * BK / VEC) {
+                const int r = idx / (BK / VEC);
+                const int c = (idx % (BK / VEC)) * VEC;
+                *reinterpret_cast<uint4*>(&sa[s][r * (BK + PAD) + c]) = ra[l];
+            }
+        }
+        #pragma unroll
+        for (int l = 0; l < NB; ++l) {
+            const int idx = tid + l * THREADS;
+            if (idx < BN * BK / VEC) {
+                const int r = idx / (BK / VEC);
+                const int c = (idx % (BK / VEC)) * VEC;
+                *reinterpret_cast<uint4*>(&sb[s][r * (BK + PAD) + c]) = rb[l];
+            }
+        }
+    };
+
+    const int ktiles = K / BK;
+    issue_load(0);
+    commit_stage(0);
+    __syncthreads();
+    for (int kt = 0; kt < ktiles; ++kt) {
+        const int s = kt & 1;
+        if (kt + 1 < ktiles)
+            issue_load((kt + 1) * BK);
+
+        #pragma unroll
+        for (int kk = 0; kk < BK / 16; ++kk) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, hpcc_bfloat16, wmma::row_major> fa[MF];
+            #pragma unroll
+            for (int i = 0; i < MF; ++i)
+                wmma::load_matrix_sync(fa[i], &sa[s][(wm * WT_M + i * 16) * (BK + PAD) + kk * 16], BK + PAD);
+            #pragma unroll
+            for (int j = 0; j < NF; ++j) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, hpcc_bfloat16, wmma::col_major> fb;
+                wmma::load_matrix_sync(fb, &sb[s][(wn * WT_N + j * 16) * (BK + PAD) + kk * 16], BK + PAD);
+                #pragma unroll
+                for (int i = 0; i < MF; ++i)
+                    wmma::mma_sync(acc[i][j], fa[i], fb, acc[i][j]);
+            }
+        }
+
+        if (kt + 1 < ktiles)
+            commit_stage(s ^ 1);
+        __syncthreads();
+    }
+
+    const int r0 = ((lane >> 4) << 2);
+    const int c0 = lane & 0xf;
+    #pragma unroll
+    for (int i = 0; i < MF; ++i)
+        #pragma unroll
+        for (int j = 0; j < NF; ++j) {
+            const int orow = bm + wm * WT_M + i * 16 + r0;
+            const int ocol = bn + wn * WT_N + j * 16 + c0;
+            hpcc_bfloat16* dst = out + static_cast<size_t>(orow) * N + ocol;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r)
+                dst[static_cast<size_t>(r) * N] = hpcc_bfloat16(acc[i][j].x[r]);
+        }
+}
+
+}  // namespace deep_gemm
