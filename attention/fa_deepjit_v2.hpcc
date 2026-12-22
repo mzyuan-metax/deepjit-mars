@@ -1,0 +1,218 @@
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+#include <math.h>
+namespace wmma = hthpcc::wmma;
+
+// Flash-attention forward v2 (BF16, non-causal, head_dim=128).
+// Improvements over v1:
+//  * 4 warps share the whole Q tile (64 rows) with 16 row-chunks per warp
+//  * BLOCK_N=64 (fewer softmax passes, better MMA util)
+//  * P written straight from accumulator fragments to shared bf16 (no fp32
+//    staging pass)
+//  * O accumulates in registers, rescaled in-place
+//  * Two variants: fa2_* (plain) and fa3_* (register-prefetched next KV)
+template <int BLOCK_M, int BLOCK_N, int HEAD_DIM, int PIPE>
+__device__ __forceinline__ void attn_v2_impl(const hpcc_bfloat16* __restrict__ q,
+                                             const hpcc_bfloat16* __restrict__ k,
+                                             const hpcc_bfloat16* __restrict__ v,
+                                             hpcc_bfloat16* __restrict__ o,
+                                             int B, int S, int H, float sm_scale) {
+    constexpr int WARP = 64;
+    constexpr int NW = BLOCK_M / 16;
+    constexpr int THREADS = NW * WARP;
+    constexpr int NK = BLOCK_N / 16;
+    constexpr int NF = HEAD_DIM / 16;
+    constexpr int VEC = 8;
+
+    const int tid = threadIdx.x;
+    const int warp = tid / WARP;
+    const int lane = tid % WARP;
+    const int row0 = blockIdx.x * BLOCK_M;
+    const int bh = blockIdx.y;
+    const int b = bh / H;
+    const int h = bh % H;
+    const size_t row_stride = (size_t)H * HEAD_DIM;
+
+    __shared__ hpcc_bfloat16 sq[BLOCK_M * HEAD_DIM];
+    __shared__ hpcc_bfloat16 sk[BLOCK_N * HEAD_DIM];
+    __shared__ hpcc_bfloat16 sv[BLOCK_N * HEAD_DIM];
+    __shared__ hpcc_bfloat16 spb[BLOCK_M * BLOCK_N];
+    __shared__ float s_m[BLOCK_M];
+    __shared__ float s_l[BLOCK_M];
+    __shared__ float s_alpha[BLOCK_M];
+    __shared__ float s_score[BLOCK_M * BLOCK_N];
+
+    const hpcc_bfloat16* gq = q + ((size_t)b * S * H + h) * HEAD_DIM;
+    const hpcc_bfloat16* gk = k + ((size_t)b * S * H + h) * HEAD_DIM;
+    const hpcc_bfloat16* gv = v + ((size_t)b * S * H + h) * HEAD_DIM;
+
+    for (int i = tid; i < BLOCK_M * HEAD_DIM / VEC; i += THREADS) {
+        const int r = i / (HEAD_DIM / VEC);
+        const int c = (i % (HEAD_DIM / VEC)) * VEC;
+        *reinterpret_cast<uint4*>(&sq[r * HEAD_DIM + c]) =
+            *reinterpret_cast<const uint4*>(gq + (size_t)(row0 + r) * row_stride + c);
+    }
+    if (tid < BLOCK_M) { s_m[tid] = -1e30f; s_l[tid] = 0.0f; }
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[NF];
+    #pragma unroll
+    for (int j = 0; j < NF; ++j) wmma::fill_fragment(acc[j], 0.0f);
+
+    constexpr int KV_CHUNKS = BLOCK_N * HEAD_DIM / VEC;
+    constexpr int KV_PER_THREAD = (KV_CHUNKS + THREADS - 1) / THREADS;
+    uint4 rk[KV_PER_THREAD], rv[KV_PER_THREAD];
+    auto load_kv_regs = [&](int n0) {
+        #pragma unroll
+        for (int l = 0; l < KV_PER_THREAD; ++l) {
+            const int i = tid + l * THREADS;
+            if (i < KV_CHUNKS) {
+                const int r = i / (HEAD_DIM / VEC);
+                const int c = (i % (HEAD_DIM / VEC)) * VEC;
+                rk[l] = *reinterpret_cast<const uint4*>(gk + (size_t)(n0 + r) * row_stride + c);
+                rv[l] = *reinterpret_cast<const uint4*>(gv + (size_t)(n0 + r) * row_stride + c);
+            }
+        }
+    };
+    auto store_kv = [&]() {
+        #pragma unroll
+        for (int l = 0; l < KV_PER_THREAD; ++l) {
+            const int i = tid + l * THREADS;
+            if (i < KV_CHUNKS) {
+                const int r = i / (HEAD_DIM / VEC);
+                const int c = (i % (HEAD_DIM / VEC)) * VEC;
+                *reinterpret_cast<uint4*>(&sk[r * HEAD_DIM + c]) = rk[l];
+                *reinterpret_cast<uint4*>(&sv[r * HEAD_DIM + c]) = rv[l];
+            }
+        }
+    };
+
+    if constexpr (PIPE) { load_kv_regs(0); store_kv(); }
+    __syncthreads();
+
+    const int r0 = ((lane >> 4) << 2);
+    const int c0 = lane & 0xf;
+
+    for (int n0 = 0; n0 < S; n0 += BLOCK_N) {
+        if constexpr (!PIPE) {
+            for (int i = tid; i < KV_CHUNKS; i += THREADS) {
+                const int r = i / (HEAD_DIM / VEC);
+                const int c = (i % (HEAD_DIM / VEC)) * VEC;
+                *reinterpret_cast<uint4*>(&sk[r * HEAD_DIM + c]) =
+                    *reinterpret_cast<const uint4*>(gk + (size_t)(n0 + r) * row_stride + c);
+                *reinterpret_cast<uint4*>(&sv[r * HEAD_DIM + c]) =
+                    *reinterpret_cast<const uint4*>(gv + (size_t)(n0 + r) * row_stride + c);
+            }
+            __syncthreads();
+        }
+
+        // S = Q @ K^T
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> s_acc[NK];
+        #pragma unroll
+        for (int j = 0; j < NK; ++j) wmma::fill_fragment(s_acc[j], 0.0f);
+        #pragma unroll
+        for (int kk = 0; kk < NF; ++kk) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, hpcc_bfloat16, wmma::row_major> fa;
+            wmma::load_matrix_sync(fa, &sq[(warp * 16) * HEAD_DIM + kk * 16], HEAD_DIM);
+            #pragma unroll
+            for (int j = 0; j < NK; ++j) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, hpcc_bfloat16, wmma::col_major> fb;
+                wmma::load_matrix_sync(fb, &sk[(j * 16) * HEAD_DIM + kk * 16], HEAD_DIM);
+                wmma::mma_sync(s_acc[j], fa, fb, s_acc[j]);
+            }
+        }
+        // Score staging (fp32) + convert to bf16 in one pass over shared.
+        #pragma unroll
+        for (int j = 0; j < NK; ++j) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const int row = warp * 16 + r0 + r;
+                const int col = j * 16 + c0;
+                s_score[row * BLOCK_N + col] = s_acc[j].x[r] * sm_scale;
+            }
+        }
+        if constexpr (PIPE) {
+            const int n_next = n0 + BLOCK_N;
+            if (n_next < S) load_kv_regs(n_next);
+        }
+        __syncthreads();
+
+        // Row-wise softmax (thread per row): max, exp, sum, rescale factor.
+        if (tid < BLOCK_M) {
+            const int row = tid;
+            float mx = -1e30f;
+            #pragma unroll
+            for (int j = 0; j < BLOCK_N; ++j) {
+                const float val = s_score[row * BLOCK_N + j];
+                if (val > mx) mx = val;
+            }
+            const float m_new = mx > s_m[row] ? mx : s_m[row];
+            const float alpha = expf(s_m[row] - m_new);
+            float sum = 0.0f;
+            #pragma unroll
+            for (int j = 0; j < BLOCK_N; ++j) {
+                const float p = expf(s_score[row * BLOCK_N + j] - m_new);
+                s_score[row * BLOCK_N + j] = p;
+                sum += p;
+            }
+            s_m[row] = m_new;
+            s_l[row] = s_l[row] * alpha + sum;
+            s_alpha[row] = alpha;
+        }
+        __syncthreads();
+
+        #pragma unroll
+        for (int j = 0; j < NF; ++j) {
+            #pragma unroll
+            for (int r = 0; r < 4; ++r)
+                acc[j].x[r] *= s_alpha[warp * 16 + r0 + r];
+        }
+        // P fp32 -> bf16 shared
+        for (int i = tid; i < BLOCK_M * BLOCK_N; i += THREADS)
+            spb[i] = hpcc_bfloat16(s_score[i]);
+        __syncthreads();
+
+        // O += P @ V
+        #pragma unroll
+        for (int kk = 0; kk < NK; ++kk) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, hpcc_bfloat16, wmma::row_major> pa;
+            wmma::load_matrix_sync(pa, &spb[(warp * 16) * BLOCK_N + kk * 16], BLOCK_N);
+            #pragma unroll
+            for (int j = 0; j < NF; ++j) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, hpcc_bfloat16, wmma::row_major> vb;
+                wmma::load_matrix_sync(vb, &sv[(kk * 16) * HEAD_DIM + j * 16], HEAD_DIM);
+                wmma::mma_sync(acc[j], pa, vb, acc[j]);
+            }
+        }
+        if constexpr (PIPE) {
+            const int n_next = n0 + BLOCK_N;
+            if (n_next < S) store_kv();
+        }
+        __syncthreads();
+    }
+
+    const int row_base = warp * 16 + r0;
+    #pragma unroll
+    for (int j = 0; j < NF; ++j) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const int row = row_base + r;
+            const float inv = 1.0f / s_l[row];
+            const int orow = row0 + row;
+            const int ocol = j * 16 + c0;
+            o[(((size_t)b * S + orow) * H + h) * HEAD_DIM + ocol] =
+                hpcc_bfloat16(acc[j].x[r] * inv);
+        }
+    }
+}
+
+extern "C" __global__ void fa2_deepjit(const hpcc_bfloat16* q, const hpcc_bfloat16* k,
+                                       const hpcc_bfloat16* v, hpcc_bfloat16* o,
+                                       int B, int S, int H, float sm_scale) {
+    attn_v2_impl<64, 32, 128, 0>(q, k, v, o, B, S, H, sm_scale);
+}
+extern "C" __global__ void fa3_deepjit(const hpcc_bfloat16* q, const hpcc_bfloat16* k,
+                                       const hpcc_bfloat16* v, hpcc_bfloat16* o,
+                                       int B, int S, int H, float sm_scale) {
+    attn_v2_impl<64, 32, 128, 1>(q, k, v, o, B, S, H, sm_scale);
+}

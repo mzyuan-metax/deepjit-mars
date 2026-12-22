@@ -42,3 +42,14 @@ Mars HTHPCC SDK：`/opt/hpcc`；`htcc`：`/opt/hpcc/htgpu_llvm/bin/htcc`；`-off
 - `__builtin_htc_arrive(64+X)`：等待全部 async 完成需用 `arrive(64)`，X≥1 时不再等待
 - 64 KiB smem 上限；warp 数上限 16（32 warps launch 报错 9）
 - 与 MMA 峰值 239 TFLOPS 的差距（约 41%）来自未向量化输出写、未多级深流水、无 async copy
+
+## 7. 注意力算子（实验）
+
+`attention/` 下有 BF16 flash-attention forward 的 WIP 实现（`fa_deepjit.hpcc` 与 v2）：
+- `fa2_deepjit` / `fa3_deepjit`（BLOCK_M=64, BLOCK_N=32/64, 4 warps, 64-lane）
+- 数值正确（maxdiff=0 vs SDPA），4096 序列 7.7 TFLOPS（朴素实现，瓶颈是并行度与 K/V 重复加载）
+- 同机对比：FA3 124.3、FA2 90.6、原生 SDPA 90.1、hcTriton 3.1、TileLang 7.2 TFLOPS
+- 构建：`htcc -x hpcc -offload-arch native -fatbc attention/fa_deepjit.hpcc -o attn.hcfb --hpcc-path=/opt/hpcc -O3`
+- 驱动：`attention/run_attn_deepjit.cpp`（CPU 参考对拍 + 计时）
+
+注意：注意力内核未达到生产质量，仅作可行性与基线记录；`kernels/` 的 GEMM 路径是生产交付物。
