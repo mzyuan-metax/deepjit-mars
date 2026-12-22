@@ -8,7 +8,6 @@
 // d: (M, N) bf16 contiguous CUDA (output, preallocated).
 
 #include <torch/extension.h>
-#include <ATen/cuda/CUDAContext.h>
 
 #include <filesystem>
 #include <memory>
