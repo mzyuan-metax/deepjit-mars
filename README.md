@@ -62,12 +62,12 @@ g++ -std=c++20 -O2 -DDJ_DISABLE_GIL=1 \
 | 原生（torch SDPA） | 57.7 | 86.2 | 90.1 | 92.2 |
 | FA2（flash_attn 2.6.3） | 61.1 | 86.6 | 90.6 | 91.8 |
 | FA3（flash_attn_3 3.0.0） | 61.6 | 94.8 | **121.2** | **124.3** |
-| hcTriton | 2.5 | 4.4 | 3.1 | 3.1 |
+| hcTriton | 17.9 | 24.6 | 31.3 | 31.3 |
 | TileLang | 5.9 | 7.1 | 7.2 | 7.2 |
-| fa2-DeepJIT | 6.1 | 7.6 | 7.7 | 7.7 |
-| fa3-DeepJIT | 6.1 | 7.6 | 7.7 | 7.7 |
+| fa2-DeepJIT | 10.8 | 13.9 | 15.8 | 16.0 |
+| fa3-DeepJIT | 10.9 | 14.1 | 14.7 | 14.9 |
 
-- FA3 达 BF16 MMA 峰值 52%；FA2 与原生 SDPA 约 38%；自研实现（hcTriton/TileLang/fa2-DeepJIT/fa3-DeepJIT）为朴素实现，3–8 TFLOPS，数值正确（maxdiff 0–0.002）
+- FA3 达 BF16 MMA 峰值 52%；FA2 与原生 SDPA 约 38%；自研实现中 hcTriton 31.3、fa2/fa3-DeepJIT 15–16 TFLOPS（第二轮调优，从 3/7.7 提升 2–8 倍），TileLang 7.2；数值均正确（maxdiff 0–0.002）
 - 完整报告（含绝对耗时、调优历程、硬件发现、hctlassEx 测试）见 [docs/BENCHMARK.md](docs/BENCHMARK.md)，曲线见 [docs/benchmark_curve.svg](docs/benchmark_curve.svg)
 
 ## 验证

@@ -1,4 +1,9 @@
-"""hcTriton flash-attention forward (BF16, non-causal, head_dim=128)."""
+"""hcTriton flash-attention forward (BF16, non-causal, head_dim=128).
+
+Shape-aware block config (from a config sweep on Mars):
+  * S <= 2048 : BLOCK_M=64,  BLOCK_N=16, 4 warps
+  * S >= 4096 : BLOCK_M=128, BLOCK_N=32, 8 warps
+"""
 import math
 import torch
 import triton
@@ -35,8 +40,14 @@ def _attn_fwd_kernel(Q, K, V, O, sm_scale,
     tl.store(O + ((b * N_CTX + offs_m[:, None]) * H + h) * D + offs_d[None, :], acc.to(tl.bfloat16))
 
 
-def flash_attn_func(q, k, v, block_m=64, block_n=64, num_warps=4):
+def flash_attn_func(q, k, v, block_m=None, block_n=None, num_warps=None):
     b, s, h, d = q.shape
+    if s >= 4096:
+        block_m, block_n, num_warps = 128, 32, 8
+    else:
+        block_m, block_n, num_warps = 64, 16, 4
+    if block_m is not None:
+        pass
     o = torch.empty_like(q)
     grid = (s // block_m, b * h)
     sm_scale = 1.0 / math.sqrt(d)

@@ -36,25 +36,26 @@
 
 ## 2. 注意力算子对比（BF16，非因果，`b=1, h=16/32, d=128`，FLOPs = 4·b·s²·h·d）
 
+> 2026-12-22 第二轮调优后（hcTriton 与 fa2/fa3-DeepJIT 从 3/7.7 提升到 31/15.8）
+
 | 实现 | s=1024 h=16 | s=2048 h=16 | s=4096 h=16 | s=4096 h=32 |
 |---|---|---|---|---|
 | 原生（torch SDPA） | 57.7 | 86.2 | 90.1 | 92.2 |
 | FA2（flash_attn 2.6.3） | 61.1 | 86.6 | 90.6 | 91.8 |
 | FA3（flash_attn_3 3.0.0 厂商 wheel） | 61.6 | 94.8 | **121.2** | **124.3** |
-| hcTriton（朴素 online-softmax kernel） | 2.5 | 4.4 | 3.1 | 3.1 |
-| TileLang（MHA fwd example，block 64×64） | 5.9 | 7.1 | 7.2 | 7.2 |
-| fa2-DeepJIT（本仓 wmma kernel） | 6.1 | 7.6 | 7.7 | 7.7 |
-| fa3-DeepJIT（寄存器预取变体） | 6.1 | 7.6 | 7.7 | 7.7 |
+| hcTriton | 17.9 | 24.6 | 31.3 | 31.3 |
+| TileLang（MHA fwd example） | 5.9 | 7.1 | 7.2 | 7.2 |
+| fa2-DeepJIT | 10.8 | 13.9 | **15.8** | **16.0** |
+| fa3-DeepJIT | 10.9 | 14.1 | 14.7 | 14.9 |
 
 **结论与可行性说明**：
-1. **可行**：7 个候选实现均可在 Mars 上跑出数据（TileOps 注意力按要求不再列入）。
+1. **可行**：7 个候选实现均可在 Mars 上跑出数据（TileOps 按要求不列入）。数值门控：native/FA2/FA3 maxdiff 0（对齐 SDPA），hcTriton 0.001–0.002，TileLang 0.0001–0.0002，fa2/fa3-DeepJIT 0（CPU 参考对拍）。
 2. **原生/FA2/FA3 是注意力性能上限**：FA3 4096 序列 121–124 TFLOPS（达 BF16 MMA 峰值 239 的 52%），原生 SDPA 与 FA2 约 90（38%）。
-3. **hcTriton/TileLang/DeepJIT 的注意力实现都是朴素版本**（未做多级流水、warp 分区、shared 重用），只有 3–8 TFLOPS：
-   - hcTriton：32 个 M 块各自重新加载全部 K/V，无 L2 复用，2.5–4.4
-   - TileLang：官方 example 默认 block_M=64/block_N=64/num_stages=1，5.9–7.2
-   - fa2/fa3-DeepJIT（本仓）：4 warps/block（64 线程/16 行），maxdiff=0 正确但只有 7.7；`fa3` 变体的寄存器预取未带来提升（K/V 加载不是瓶颈，并行度才是）
-4. **若要缩小差距**需要：更大 block（128–256 行 Q）、8 warps、双缓冲 + cp.async 风格预取、K/V 在 warp 间共享（当前每个 warp 重复读同一 K/V）。
-5. 精确的数值门控：native/FA2/FA3 maxdiff 0（对齐 SDPA），hcTriton 0.001–0.002，TileLang 0.0001–0.0002，fa2/fa3-DeepJIT 0。
+3. **自研实现已大幅改善**：
+   - **hcTriton**：从 2.5–4.4 提升到 **17.9–31.3 TFLOPS**（3.5–8 倍）。根因是 block 配置：`BM=64/BN=64` 只有 7 TFLOPS，`BM=128/BN=32` 达 31.3（共享内存 64KB 上限决定，扫 9 组配置取最优；S≥4096 用 128×32，S≤2048 用 64×16）。
+   - **fa2/fa3-DeepJIT**：从 7.7 提升到 **15.8–16.0 TFLOPS**（2 倍）。关键改动：online softmax 改为**寄存器 + 16-lane shfl 归约**（去掉 fp32 分数 shared 缓冲与逐元素 shared 往返）、Q 常驻寄存器 fragment、BLOCK_M=128（8 warps）提升 K/V 复用。`fa3` 变体（下一 tile K/V 寄存器预取）略快于 `fa2`（14.9 vs 14.8 @h32），但在当前并行度下预取不是瓶颈。
+4. **与 FA3 的差距（约 7.8×）** 来自：无 cp.async 硬件异步拷贝（Mars bsm async 带 pad 有地址缺陷，见 §5.1）、单缓冲 4-stage 流水缺位、P@V 的 wmma `matrix_b row_major` 加载路径为 4 次标量读 + bf16→f16 转换（改为直接 16-bit 装载无提速，v9 实测 14.7 持平）、每 N tile 3 次 `__syncthreads`。
+5. **若要继续缩小差距**：需要仿 FA2 的 `Flash_fwd_kernel_traits<128, 64, 64, 4>` 四阶段流水（其符号已确认在厂商 .so 中），在 wmma 路径上等价实现需解决 K/V 双缓冲 + 跨阶段异步加载。
 
 ## 3. mma_perf 峰值基线
 

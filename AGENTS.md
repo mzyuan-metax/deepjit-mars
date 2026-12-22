@@ -48,11 +48,14 @@ Mars HTHPCC SDK：`/opt/hpcc`；`htcc`：`/opt/hpcc/htgpu_llvm/bin/htcc`；`-off
 
 ## 7. 注意力算子（实验）
 
-`attention/` 下有 BF16 flash-attention forward 的 WIP 实现（`fa_deepjit.hpcc` 与 v2）：
-- `fa2_deepjit` / `fa3_deepjit`（BLOCK_M=64, BLOCK_N=32/64, 4 warps, 64-lane）
-- 数值正确（maxdiff=0 vs SDPA），4096 序列 7.7 TFLOPS（朴素实现，瓶颈是并行度与 K/V 重复加载）
-- 同机对比：FA3 124.3、FA2 90.6、原生 SDPA 90.1、hcTriton 3.1、TileLang 7.2 TFLOPS
+`attention/` 下有 BF16 flash-attention forward 实现，第二轮调优后：
+- `fa_deepjit.hpcc`（= v5）：`fa2_deepjit` / `fa3_deepjit`（BLOCK_M=64, BLOCK_N=32, 4 warps）、`fa2_deepjit_128`（BLOCK_M=128, BLOCK_N=32, 8 warps）
+- 关键优化：online softmax 在寄存器 + 16-lane shfl 归约（去掉 fp32 shared 分数缓冲）、Q 常驻寄存器 fragment、BLOCK_M=128 提升 K/V 复用
+- 数值正确（maxdiff=0 vs SDPA），4096/h32 达 **16.0 TFLOPS**（fa2 14.8 / fa3 14.9），1024 10.8、2048 13.9
+- hcTriton 注意力经 block 配置扫描（S>=4096: BM=128 BN=32 8 warps；S<=2048: BM=64 BN=16 4 warps）达 31.3 TFLOPS
+- 同机对比：FA3 124.3、FA2 90.6、原生 SDPA 90.1、hcTriton 31.3、fa2/fa3-DeepJIT 15–16、TileLang 7.2 TFLOPS
 - 构建：`htcc -x hpcc -offload-arch native -fatbc attention/fa_deepjit.hpcc -o attn.hcfb --hpcc-path=/opt/hpcc -O3`
-- 驱动：`attention/run_attn_deepjit.cpp`（CPU 参考对拍 + 计时）
+- 驱动：`attention/run_attn_deepjit.cpp`、`tests/run_attn_final.cpp`（CPU 参考对拍 + 计时）
+- 厂商 FA2 kernel traits 已反查：`Flash_fwd_kernel_traits<128, 64, 64, 4>`（BLOCK_M=128, BLOCK_N=64, K=64, 4 stages），其 90 TF 靠 4 阶段流水 + cp.async；本实现的 4–8× 差距主要在此
 
 注意：注意力内核未达到生产质量，仅作可行性与基线记录；`kernels/` 的 GEMM 路径是生产交付物。

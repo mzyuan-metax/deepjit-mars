@@ -1,0 +1,244 @@
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+#include <math.h>
+namespace wmma = hthpcc::wmma;
+
+// Flash-attention forward v4 (BF16, head_dim=128, non-causal).
+//
+// Key optimizations vs v1-v3:
+//  * Q kept in registers (matrix_a fragments) for the whole N loop -> no Q
+//    shared buffer (saves 16-32 KB)
+//  * online softmax done in registers using 16-lane shfl reductions over the
+//    accumulator fragment layout (row = (lane>>4)<<2 + u, col = lane & 0xf)
+//    -> no fp32 score buffer, no per-element shared traffic
+//  * P written to a small bf16 shared tile (64xBLOCK_N) and reloaded as
+//    matrix_a fragments for the P@V matmul
+//  * smem = K(8KB) + V(8KB) + P(4KB) = 20 KB -> 3 CTAs/SM (12 warps/SM)
+template <int BLOCK_M, int BLOCK_N, int HEAD_DIM, int PIPE>
+__device__ __forceinline__ void attn_v4_impl(const hpcc_bfloat16* __restrict__ q,
+                                             const hpcc_bfloat16* __restrict__ k,
+                                             const hpcc_bfloat16* __restrict__ v,
+                                             hpcc_bfloat16* __restrict__ o,
+                                             int B, int S, int H, float sm_scale) {
+    constexpr int WARP = 64;
+    constexpr int NW = BLOCK_M / 16;          // 4 warps for 64 rows
+    constexpr int THREADS = NW * WARP;
+    constexpr int NK = BLOCK_N / 16;          // 2 for BLOCK_N=32
+    constexpr int NF = HEAD_DIM / 16;         // 8
+    constexpr int VEC = 8;
+
+    const int tid = threadIdx.x;
+    const int warp = tid / WARP;
+    const int lane = tid % WARP;
+    const int row0 = blockIdx.x * BLOCK_M;
+    const int bh = blockIdx.y;
+    const int b = bh / H;
+    const int h = bh % H;
+    const size_t row_stride = (size_t)H * HEAD_DIM;
+
+    __shared__ hpcc_bfloat16 sq[BLOCK_M * HEAD_DIM];
+    __shared__ hpcc_bfloat16 sk[BLOCK_N * HEAD_DIM];
+    __shared__ hpcc_bfloat16 sv[BLOCK_N * HEAD_DIM];
+    __shared__ hpcc_bfloat16 spb[BLOCK_M * BLOCK_N];
+
+    const hpcc_bfloat16* gq = q + ((size_t)b * S * H + h) * HEAD_DIM;
+    const hpcc_bfloat16* gk = k + ((size_t)b * S * H + h) * HEAD_DIM;
+    const hpcc_bfloat16* gv = v + ((size_t)b * S * H + h) * HEAD_DIM;
+
+    // Stage Q through shared with coalesced 16-byte loads, then load the
+    // register fragments from shared (global strided loads are 64-way scattered).
+    constexpr int Q_CHUNKS = BLOCK_M * HEAD_DIM / VEC;
+    for (int i = tid; i < Q_CHUNKS; i += THREADS) {
+        const int r = i / (HEAD_DIM / VEC);
+        const int c = (i % (HEAD_DIM / VEC)) * VEC;
+        *reinterpret_cast<uint4*>(&sq[r * HEAD_DIM + c]) =
+            *reinterpret_cast<const uint4*>(gq + (size_t)(row0 + r) * row_stride + c);
+    }
+    __syncthreads();
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, hpcc_bfloat16, wmma::row_major> qa[NF];
+    #pragma unroll
+    for (int kk = 0; kk < NF; ++kk) {
+        wmma::load_matrix_sync(qa[kk], &sq[(warp * 16) * HEAD_DIM + kk * 16], HEAD_DIM);
+    }
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[NF];
+    #pragma unroll
+    for (int j = 0; j < NF; ++j) wmma::fill_fragment(acc[j], 0.0f);
+
+    float m_reg[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+    float l_reg[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    const unsigned long long mask64 = 0xffffffffffffffffULL;
+    const int r0 = ((lane >> 4) << 2);
+    const int c0 = lane & 0xf;
+
+    constexpr int KV_CHUNKS = BLOCK_N * HEAD_DIM / VEC;
+    constexpr int KV_PER_THREAD = (KV_CHUNKS + THREADS - 1) / THREADS;
+    uint4 rk[KV_PER_THREAD], rv[KV_PER_THREAD];
+    auto load_kv_regs = [&](int n0) {
+        #pragma unroll
+        for (int l = 0; l < KV_PER_THREAD; ++l) {
+            const int i = tid + l * THREADS;
+            if (i < KV_CHUNKS) {
+                const int r = i / (HEAD_DIM / VEC);
+                const int c = (i % (HEAD_DIM / VEC)) * VEC;
+                rk[l] = *reinterpret_cast<const uint4*>(gk + (size_t)(n0 + r) * row_stride + c);
+                rv[l] = *reinterpret_cast<const uint4*>(gv + (size_t)(n0 + r) * row_stride + c);
+            }
+        }
+    };
+    auto store_kv = [&]() {
+        #pragma unroll
+        for (int l = 0; l < KV_PER_THREAD; ++l) {
+            const int i = tid + l * THREADS;
+            if (i < KV_CHUNKS) {
+                const int r = i / (HEAD_DIM / VEC);
+                const int c = (i % (HEAD_DIM / VEC)) * VEC;
+                *reinterpret_cast<uint4*>(&sk[r * HEAD_DIM + c]) = rk[l];
+                *reinterpret_cast<uint4*>(&sv[r * HEAD_DIM + c]) = rv[l];
+            }
+        }
+    };
+
+    if constexpr (PIPE) { load_kv_regs(0); store_kv(); }
+    __syncthreads();
+
+    for (int n0 = 0; n0 < S; n0 += BLOCK_N) {
+        if constexpr (!PIPE) {
+            for (int i = tid; i < KV_CHUNKS; i += THREADS) {
+                const int r = i / (HEAD_DIM / VEC);
+                const int c = (i % (HEAD_DIM / VEC)) * VEC;
+                *reinterpret_cast<uint4*>(&sk[r * HEAD_DIM + c]) =
+                    *reinterpret_cast<const uint4*>(gk + (size_t)(n0 + r) * row_stride + c);
+                *reinterpret_cast<uint4*>(&sv[r * HEAD_DIM + c]) =
+                    *reinterpret_cast<const uint4*>(gv + (size_t)(n0 + r) * row_stride + c);
+            }
+            __syncthreads();
+        }
+        if constexpr (PIPE) {
+            const int n_next = n0 + BLOCK_N;
+            if (n_next < S) load_kv_regs(n_next);
+        }
+
+        // S = Q @ K^T  (NK fragments of 16x16 per warp)
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> s_acc[NK];
+        #pragma unroll
+        for (int j = 0; j < NK; ++j) wmma::fill_fragment(s_acc[j], 0.0f);
+        #pragma unroll
+        for (int kk = 0; kk < NF; ++kk) {
+            #pragma unroll
+            for (int j = 0; j < NK; ++j) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, hpcc_bfloat16, wmma::col_major> kb;
+                wmma::load_matrix_sync(kb, &sk[(j * 16) * HEAD_DIM + kk * 16], HEAD_DIM);
+                wmma::mma_sync(s_acc[j], qa[kk], kb, s_acc[j]);
+            }
+        }
+
+        // Online softmax in registers.
+        // Each lane holds 4 rows (r0..r0+3) and one column c0 per 16x16 tile.
+        float row_max[4];
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) row_max[u] = -1e30f;
+        #pragma unroll
+        for (int j = 0; j < NK; ++j) {
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                float v = s_acc[j].x[u] * sm_scale;
+                if (v > row_max[u]) row_max[u] = v;
+            }
+        }
+        // reduce across the 16 lanes that share the same row group (width 16)
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            float v = row_max[u];
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1)
+                v = fmaxf(v, __shfl_xor_sync(mask64, v, off, 16));
+            const float mn = fmaxf(m_reg[u], v);
+            const float alpha = expf(m_reg[u] - mn);
+            s_acc[0].x[u] = s_acc[0].x[u]; // keep
+            // rescale accumulators
+            #pragma unroll
+            for (int j = 0; j < NF; ++j) acc[j].x[u] *= alpha;
+            l_reg[u] *= alpha;
+            m_reg[u] = mn;
+            // store per-row alpha for P normalization later (not needed: use m_reg)
+            row_max[u] = mn;
+        }
+        // P = exp(S*scale - m) and row sum
+        float row_sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        #pragma unroll
+        for (int j = 0; j < NK; ++j) {
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const float p = expf(s_acc[j].x[u] * sm_scale - row_max[u]);
+                s_acc[j].x[u] = p;
+                row_sum[u] += p;
+            }
+        }
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            float v = row_sum[u];
+            #pragma unroll
+            for (int off = 8; off > 0; off >>= 1)
+                v += __shfl_xor_sync(mask64, v, off, 16);
+            l_reg[u] += v;
+        }
+        // Write P (bf16) to shared in row-major layout.
+        #pragma unroll
+        for (int j = 0; j < NK; ++j) {
+            #pragma unroll
+            for (int u = 0; u < 4; ++u) {
+                const int row = warp * 16 + r0 + u;
+                const int col = j * 16 + c0;
+                spb[row * BLOCK_N + col] = hpcc_bfloat16(s_acc[j].x[u]);
+            }
+        }
+        __syncthreads();
+
+        // O += P @ V
+        #pragma unroll
+        for (int kk = 0; kk < NK; ++kk) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, hpcc_bfloat16, wmma::row_major> pa;
+            wmma::load_matrix_sync(pa, &spb[(warp * 16) * BLOCK_N + kk * 16], BLOCK_N);
+            #pragma unroll
+            for (int j = 0; j < NF; ++j) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, hpcc_bfloat16, wmma::row_major> vb;
+                wmma::load_matrix_sync(vb, &sv[(kk * 16) * HEAD_DIM + j * 16], HEAD_DIM);
+                wmma::mma_sync(acc[j], pa, vb, acc[j]);
+            }
+        }
+        if constexpr (PIPE) {
+            const int n_next = n0 + BLOCK_N;
+            if (n_next < S) store_kv();
+        }
+        __syncthreads();
+    }
+
+    // Normalize and write O.
+    #pragma unroll
+    for (int j = 0; j < NF; ++j) {
+        #pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int r = r0 + u;
+            const float inv = 1.0f / l_reg[u];
+            const int orow = row0 + warp * 16 + r;
+            o[(((size_t)b * S + orow) * H + h) * HEAD_DIM + j * 16 + c0] =
+                hpcc_bfloat16(acc[j].x[u] * inv);
+        }
+    }
+}
+
+extern "C" __global__ void attn_64x32(const hpcc_bfloat16* q, const hpcc_bfloat16* k, const hpcc_bfloat16* v, hpcc_bfloat16* o, int B, int S, int H, float sm_scale) {
+    attn_v4_impl<64, 32, 128, 0>(q, k, v, o, B, S, H, sm_scale);
+}
+extern "C" __global__ void attn_128x32(const hpcc_bfloat16* q, const hpcc_bfloat16* k, const hpcc_bfloat16* v, hpcc_bfloat16* o, int B, int S, int H, float sm_scale) {
+    attn_v4_impl<128, 32, 128, 0>(q, k, v, o, B, S, H, sm_scale);
+}
+extern "C" __global__ void attn_128x64(const hpcc_bfloat16* q, const hpcc_bfloat16* k, const hpcc_bfloat16* v, hpcc_bfloat16* o, int B, int S, int H, float sm_scale) {
+    attn_v4_impl<128, 64, 128, 0>(q, k, v, o, B, S, H, sm_scale);
+}
+extern "C" __global__ void attn_64x64(const hpcc_bfloat16* q, const hpcc_bfloat16* k, const hpcc_bfloat16* v, hpcc_bfloat16* o, int B, int S, int H, float sm_scale) {
+    attn_v4_impl<64, 64, 128, 0>(q, k, v, o, B, S, H, sm_scale);
+}

@@ -1,0 +1,91 @@
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+namespace wmma = hthpcc::wmma;
+
+// Measure just the Q@K^T + P@V loop cost (no softmax) to isolate softmax overhead.
+template <int BLOCK_M, int BLOCK_N, int HEAD_DIM>
+__device__ __forceinline__ void attn_nosoftmax(const hpcc_bfloat16* __restrict__ q,
+                                               const hpcc_bfloat16* __restrict__ k,
+                                               const hpcc_bfloat16* __restrict__ v,
+                                               hpcc_bfloat16* __restrict__ o,
+                                               int B, int S, int H, float sm_scale) {
+    constexpr int WARP = 64;
+    constexpr int NW = BLOCK_M / 16;
+    constexpr int THREADS = NW * WARP;
+    constexpr int NK = BLOCK_N / 16;
+    constexpr int NF = HEAD_DIM / 16;
+    constexpr int VEC = 8;
+    const int tid = threadIdx.x;
+    const int warp = tid / WARP;
+    const int lane = tid % WARP;
+    const int row0 = blockIdx.x * BLOCK_M;
+    const int bh = blockIdx.y;
+    const int b = bh / H, h = bh % H;
+    const size_t row_stride = (size_t)H * HEAD_DIM;
+    __shared__ hpcc_bfloat16 sk[BLOCK_N * HEAD_DIM];
+    __shared__ hpcc_bfloat16 sv[BLOCK_N * HEAD_DIM];
+    __shared__ hpcc_bfloat16 spb[BLOCK_M * BLOCK_N];
+    const hpcc_bfloat16* gk = k + ((size_t)b * S * H + h) * HEAD_DIM;
+    const hpcc_bfloat16* gv = v + ((size_t)b * S * H + h) * HEAD_DIM;
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, hpcc_bfloat16, wmma::row_major> qa[NF];
+    const hpcc_bfloat16* gq = q + ((size_t)b * S * H + h) * HEAD_DIM;
+    #pragma unroll
+    for (int kk = 0; kk < NF; ++kk)
+        wmma::load_matrix_sync(qa[kk], gq + (size_t)(row0 + warp * 16) * row_stride + kk * 16, (unsigned)row_stride);
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[NF];
+    #pragma unroll
+    for (int j = 0; j < NF; ++j) wmma::fill_fragment(acc[j], 0.0f);
+    constexpr int KV_CHUNKS = BLOCK_N * HEAD_DIM / VEC;
+    for (int n0 = 0; n0 < S; n0 += BLOCK_N) {
+        for (int i = tid; i < KV_CHUNKS; i += THREADS) {
+            const int r = i / (HEAD_DIM / VEC);
+            const int c = (i % (HEAD_DIM / VEC)) * VEC;
+            *reinterpret_cast<uint4*>(&sk[r * HEAD_DIM + c]) = *reinterpret_cast<const uint4*>(gk + (size_t)(n0 + r) * row_stride + c);
+            *reinterpret_cast<uint4*>(&sv[r * HEAD_DIM + c]) = *reinterpret_cast<const uint4*>(gv + (size_t)(n0 + r) * row_stride + c);
+        }
+        __syncthreads();
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> s_acc[NK];
+        #pragma unroll
+        for (int j = 0; j < NK; ++j) wmma::fill_fragment(s_acc[j], 0.0f);
+        #pragma unroll
+        for (int kk = 0; kk < NF; ++kk) {
+            #pragma unroll
+            for (int j = 0; j < NK; ++j) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, hpcc_bfloat16, wmma::col_major> kb;
+                wmma::load_matrix_sync(kb, &sk[(j * 16) * HEAD_DIM + kk * 16], HEAD_DIM);
+                wmma::mma_sync(s_acc[j], qa[kk], kb, s_acc[j]);
+            }
+        }
+        const int r0 = ((lane >> 4) << 2);
+        const int c0 = lane & 0xf;
+        #pragma unroll
+        for (int j = 0; j < NK; ++j) {
+            #pragma unroll
+            for (int u = 0; u < 4; ++u)
+                spb[(warp * 16 + r0 + u) * BLOCK_N + j * 16 + c0] = hpcc_bfloat16(s_acc[j].x[u]);
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int kk = 0; kk < NK; ++kk) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, hpcc_bfloat16, wmma::row_major> pa;
+            wmma::load_matrix_sync(pa, &spb[(warp * 16) * BLOCK_N + kk * 16], BLOCK_N);
+            #pragma unroll
+            for (int j = 0; j < NF; ++j) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, hpcc_bfloat16, wmma::row_major> vb;
+                wmma::load_matrix_sync(vb, &sv[(kk * 16) * HEAD_DIM + j * 16], HEAD_DIM);
+                wmma::mma_sync(acc[j], pa, vb, acc[j]);
+            }
+        }
+        __syncthreads();
+    }
+    const int r0 = ((lane >> 4) << 2);
+    const int c0 = lane & 0xf;
+    #pragma unroll
+    for (int j = 0; j < NF; ++j)
+        #pragma unroll
+        for (int u = 0; u < 4; ++u)
+            o[(((size_t)b * S + (row0 + warp * 16 + r0 + u)) * H + h) * HEAD_DIM + j * 16 + c0] = hpcc_bfloat16(acc[j].x[u]);
+}
+extern "C" __global__ void attn_ns64(const hpcc_bfloat16* q, const hpcc_bfloat16* k, const hpcc_bfloat16* v, hpcc_bfloat16* o, int B, int S, int H, float sc) { attn_nosoftmax<64,32,128>(q,k,v,o,B,S,H,sc); }
+extern "C" __global__ void attn_ns128(const hpcc_bfloat16* q, const hpcc_bfloat16* k, const hpcc_bfloat16* v, hpcc_bfloat16* o, int B, int S, int H, float sc) { attn_nosoftmax<128,32,128>(q,k,v,o,B,S,H,sc); }

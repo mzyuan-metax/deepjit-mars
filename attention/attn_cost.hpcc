@@ -1,0 +1,46 @@
+#include <hpcc_bfloat16.h>
+#include <__clang_hpcc_mma_functions.h>
+#include <hc_runtime.h>
+#include <math.h>
+namespace wmma = hthpcc::wmma;
+
+// Microbenchmark: expf throughput and 16x16x16 MMA throughput per warp.
+extern "C" __global__ void exp_bench(float* out, int iters) {
+    const int tid = threadIdx.x;
+    float acc = 0.0f;
+    float x = (float)(tid % 7) * 0.1f;
+    for (int i = 0; i < iters; ++i) {
+        acc += expf(x + (float)i * 0.0001f);
+    }
+    if (tid < 64) out[tid] = acc;
+}
+
+extern "C" __global__ void exp2_bench(float* out, int iters) {
+    const int tid = threadIdx.x;
+    float acc = 0.0f;
+    float x = (float)(tid % 7) * 0.1f;
+    for (int i = 0; i < iters; ++i) {
+        acc += exp2f(x + (float)i * 0.0001f);
+    }
+    if (tid < 64) out[tid] = acc;
+}
+
+extern "C" __global__ void mma_bench(float* out, int iters) {
+    __shared__ hpcc_bfloat16 a[16 * 16];
+    __shared__ hpcc_bfloat16 b[16 * 16];
+    const int tid = threadIdx.x;
+    for (int i = tid; i < 256; i += blockDim.x) { a[i] = hpcc_bfloat16(1.0f); b[i] = hpcc_bfloat16(1.0f); }
+    __syncthreads();
+    if (tid >= 64) return;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
+    wmma::fill_fragment(acc, 0.0f);
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, hpcc_bfloat16, wmma::row_major> fa;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, hpcc_bfloat16, wmma::col_major> fb;
+    wmma::load_matrix_sync(fa, a, 16);
+    wmma::load_matrix_sync(fb, b, 16);
+    for (int i = 0; i < iters; ++i) {
+        wmma::mma_sync(acc, fa, fb, acc);
+    }
+    float s = acc.x[0] + acc.x[1] + acc.x[2] + acc.x[3];
+    if (tid == 0) out[0] = s;
+}
