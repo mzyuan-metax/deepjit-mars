@@ -33,23 +33,26 @@ g++ -std=c++20 -O2 -DDJ_DISABLE_GIL=1 \
 
 ## 性能对比（BF16 GEMM，真机全量验证）
 
-同机实测（BF16 输入输出 / FP32 累加，A@B^T；hcBLAS 为 `torch.matmul` 基准，hcTriton 为 9 配置扫描最优）：
+以 **hcBLAS = 100%** 归一化（括号内为绝对 TFLOPS）；同机实测，BF16 输入输出 / FP32 累加，A@B^T：
 
-| 形状 (M×N×K) | hcBLAS (TFLOPS) | hcTriton (TFLOPS) | DeepGEMM(DeepJIT 版) (TFLOPS) | DeepJIT vs hcBLAS |
-|---|---|---|---|---|
-| 512³ | 23.1 | 13.7 | 7.0 | -69.7% |
-| 1024³ | 88.9 | 31.3 | 33.5 | -62.3% |
-| 2048³ | 129.2 | 68.1 | 61.7 | -52.2% |
-| 4096³ | 194.5 | 84.9 | **101.4** | -47.9% |
-| 2048×7168×2048 | 166.5 | 79.9 | 89.5 | -46.2% |
-| 4096×4096×14336 | 198.1 | 88.7 | 80.6 | -59.3% |
-| 8192³ | 225.1 | 88.6 | **103.6** | -54.0% |
+| 形状 (M×N×K) | hcBLAS (基准) | hctlassEx BF16 | hcTriton | TileLang | DeepGEMM(DeepJIT 版) |
+|---|---|---|---|---|---|
+| 512³ | 23.1 (100%) | 62.8% | 59.3% | 21.6% | 30.3% |
+| 1024³ | 88.9 (100%) | 94.5% | 35.2% | 24.9% | 37.7% |
+| 2048³ | 129.2 (100%) | 100.6% | 52.7% | 23.3% | 47.8% |
+| 4096³ | 194.5 (100%) | 99.6% | 43.7% | 20.3% | **52.1%** |
+| 4096×4096×14336 | 198.1 (100%) | 102.1% | 44.8% | 17.4% | 40.7% |
+| 2048×7168×2048 | 166.5 (100%) | 104.1% | 48.0% | 23.6% | **53.8%** |
+| 8192³ | 225.1 (100%) | 89.9% | 39.4% | 17.9% | **46.0%** |
 
-- 4096³ 上 DeepJIT 版 **101.4 TFLOPS**，较初始基线 42.6 TFLOPS 提升 **+138%**，超过 hcTriton 19%
-- 同机 BF16 MMA 指令峰值 239 TFLOPS（mma_perf）：hcBLAS 81%、hcTriton 36%、DeepJIT 版 42%
-- 完整报告与 ±% 明细见 [docs/BENCHMARK.md](docs/BENCHMARK.md)，曲线见 [docs/benchmark_curve.svg](docs/benchmark_curve.svg)
+- 几何平均（7 形状）：hctlassEx 92.2% · hcTriton 45.6% · TileLang 21.1% · DeepJIT 版 43.3%
+- 4096³ 上 DeepJIT 版 **101.4 TFLOPS = 52.1% hcBLAS**，较初始 42.6 TFLOPS 提升 +138%
+- 同机 BF16 MMA 指令峰值 239 TFLOPS（mma_perf）：hcBLAS 81.4%、DeepJIT 42.4%、hcTriton 35.5%、TileLang 16.5%
+- 完整报告（含绝对耗时表、调优历程、硬件发现、hctlassEx 深度测试）见 [docs/BENCHMARK.md](docs/BENCHMARK.md)，曲线见 [docs/benchmark_curve.svg](docs/benchmark_curve.svg)
 
 ![BF16 GEMM 性能曲线](docs/benchmark_curve.svg)
+
+**注意力算子横向对比**（非 GEMM，仅量级参照）：同机 FA2（flash_attn 2.6.3）4096 序列 89.7–92.9 TFLOPS，FA3（flash_attn_3 3.0.0 厂商 wheel）121.2–124.3 TFLOPS（= 52.0% BF16 MMA 峰值）。
 
 ## 验证
 
