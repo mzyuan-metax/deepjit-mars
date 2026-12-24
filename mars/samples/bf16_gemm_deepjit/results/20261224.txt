@@ -1,0 +1,15 @@
+2026-12-24 真机运行记录（Mars GPU 单卡 CUDA_VISIBLE_DEVICES=1，SDK 3.10.2.6，
+torch 2.13.1 平台构建，deep_jit 扩展 + deep_gemm 0.5.1；命令：
+bash mars/samples/bf16_gemm_deepjit/run.sh）
+
+环境提示（非错误）：
+  UserWarning: Failed to initialize NumPy: No module named 'numpy'
+  UserWarning: Could not find flash_attn package installed
+
+输出（原文）：
+shape 4096x4096x4096: maxdiff=0.9993 (tol=6.9662) OK
+deep_jit bf16_gemm_nt 4096^3: 1.214 ms 113.2 TFLOPS
+SAMPLE PASS
+
+说明：maxdiff ~1.0 为 BF16 输出量化量级（4096³ 参考值幅值 ~180，BF16 ulp ~1.0），
+容差内；TFLOPS 113.2 与 C++ 直调档（115.5）同档，主机负载敏感波动见 mars/PERF.md。

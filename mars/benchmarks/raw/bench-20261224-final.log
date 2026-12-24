@@ -1,0 +1,71 @@
+===== run_final_bench =====
+compile_ms=2.0 memcache_hit_us=48.2 same=1
+512x512x512 0.038 ms 7.1 TFLOPS maxdiff=0.015625
+1024x1024x1024 0.063 ms 33.8 TFLOPS maxdiff=0.015625
+2048x2048x2048 0.265 ms 64.8 TFLOPS maxdiff=0.015625
+4096x4096x4096 1.308 ms 105.0 TFLOPS maxdiff=0.015625
+8192x8192x8192 10.122 ms 108.6 TFLOPS maxdiff=0.03125
+4096x4096x14336 7.386 ms 65.1 TFLOPS maxdiff=0.015625
+deepjit_launch_us_median=9.381
+===== bench_deepgemm_cpp =====
+cold_compile_and_launch_ms=14.7
+warm_launch_ms=0.0236
+deepgemm_cpp 512x512x512: 0.035 ms  7.6 TFLOPS  maxdiff=0.015625
+deepgemm_cpp 1024x1024x1024: 0.061 ms  35.2 TFLOPS  maxdiff=0.015625
+deepgemm_cpp 2048x2048x2048: 0.253 ms  67.8 TFLOPS  maxdiff=0.015625
+deepgemm_cpp 4096x4096x4096: 1.190 ms  115.5 TFLOPS  maxdiff=0.015625
+deepgemm_cpp 8192x8192x8192: 9.124 ms  120.5 TFLOPS  maxdiff=0.03125
+deepgemm_cpp 4096x4096x14336: 4.096 ms  117.4 TFLOPS  maxdiff=0.015625
+deepgemm_cpp 2048x7168x2048: 0.620 ms  97.0 TFLOPS  maxdiff=0.015625
+===== test_attention_jit =====
+[PASS] A1 jit_compile_fa_deepjit 
+[PASS] A2 fa2_deepjit_correctness maxdiff=0.000173
+[PASS] A3 fa3_deepjit_load_launch_correct maxdiff=0.000289
+[PASS] A3 fa2_deepjit_128_load_launch_correct maxdiff=0.000289
+fa2_deepjit_128 s=4096 h=32: 17.239 ms 15.9 TFLOPS
+[PASS] A4 attention_tflops_sanity TFLOPS=15.945540
+SUMMARY ALL_PASS failures=0
+===== test_jit_contract_run1 =====
+compile_ms=521.2
+[PASS] T1 jit_chain_compile 
+[PASS] T1 jit_chain_verify (out=3.5)
+[PASS] T3 mem_cache_reuse 
+[14:32:07.150][HCC][E]ModuleGetFunction error 
+[PASS] T2 kernel_name_contract_wrong_tag_throws 
+[PASS] T4 smem_over_64kib_rejected 
+[PASS] T5 warp32_launch_rejected Panic error (/home/test/deepjit-func-v2/deepjit-mars/include/deep_jit/backend/hpcc/driver.hpp:32): driver::lazy_hcModule
+[PASS] T5 warp16_launch_ok 
+[PASS] T6 option_override_digest_differs 
+[PASS] T6 option_override_kernel_usable 
+SUMMARY ALL_PASS failures=0
+===== test_jit_contract_run2 =====
+compile_ms=1.9
+[PASS] T1 jit_chain_compile 
+[PASS] T1 jit_chain_verify (out=3.5)
+[PASS] T3 mem_cache_reuse 
+[14:32:16.249][HCC][E]ModuleGetFunction error 
+[PASS] T2 kernel_name_contract_wrong_tag_throws 
+[PASS] T4 smem_over_64kib_rejected 
+[PASS] T5 warp32_launch_rejected Panic error (/home/test/deepjit-func-v2/deepjit-mars/include/deep_jit/backend/hpcc/driver.hpp:32): driver::lazy_hcModule
+[PASS] T5 warp16_launch_ok 
+[PASS] T6 option_override_digest_differs 
+[PASS] T6 option_override_kernel_usable 
+SUMMARY ALL_PASS failures=0
+== RUN test_backend ==
+   rc=0 OK (/tmp/deepjit-mars-tests-20261224-143114/test_backend.log)
+== RUN test_jit_contract(run1:cold) ==
+   rc=0 OK (/tmp/deepjit-mars-tests-20261224-143114/test_jit_contract_run1.log)
+== RUN test_jit_contract(run2:disk-cache) ==
+   rc=0 OK (/tmp/deepjit-mars-tests-20261224-143114/test_jit_contract_run2.log)
+== disk-cache check: cold=521.2ms warm=1.9ms ==
+== RUN test_api_surface ==
+   rc=0 OK (/tmp/deepjit-mars-tests-20261224-143114/test_api_surface.log)
+== RUN run_final_bench ==
+   rc=0 OK (/tmp/deepjit-mars-tests-20261224-143114/run_final_bench.log)
+== RUN bench_deepgemm_cpp ==
+   rc=0 OK (/tmp/deepjit-mars-tests-20261224-143114/bench_deepgemm_cpp.log)
+== RUN test_attention_jit ==
+   rc=0 OK (/tmp/deepjit-mars-tests-20261224-143114/test_attention_jit.log)
+== RUN test_python_integration ==
+   rc=0 OK (/tmp/deepjit-mars-tests-20261224-143114/test_python_integration.log)
+==== SUMMARY: ALL_PASS ====
