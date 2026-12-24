@@ -18,14 +18,20 @@ int main(){
     std::ifstream in("kernels/wmma_dgemm.hpcc");
     std::stringstream ss; ss << in.rdbuf();
     const std::string source = ss.str();
+    // Guard against silent drift between the kernel export config and the
+    // launch grid hardcoded below.
+    if (source.find("bf16_gemm_impl<256, 128, 32") == std::string::npos) {
+        std::fprintf(stderr, "wmma_dgemm.hpcc export config changed; update the launch grid in this bench\n");
+        return 1;
+    }
 
     auto jit = std::make_shared<Runtime>(deep_jit::Config(root, "DJBENCH"));
     auto c0 = std::chrono::steady_clock::now();
-    const auto kernel = jit->compile("bf16_dgemm_nt", source);
+    const auto kernel = jit->compile("bf16_gemm_nt", source);
     auto c1 = std::chrono::steady_clock::now();
     double compile_ms = std::chrono::duration<double,std::milli>(c1-c0).count();
     auto l1 = std::chrono::steady_clock::now();
-    const auto cached = jit->compile("bf16_dgemm_nt", source);
+    const auto cached = jit->compile("bf16_gemm_nt", source);
     auto l2 = std::chrono::steady_clock::now();
     double memcache_us = std::chrono::duration<double,std::micro>(l2-l1).count();
     printf("compile_ms=%.1f memcache_hit_us=%.1f same=%d\n", compile_ms, memcache_us, kernel==cached);
@@ -44,7 +50,10 @@ int main(){
         hcMemset(dc,0,(size_t)M*N*2);
         deep_jit::hpcc::LaunchOptions lo;
         lo.num_smem_bytes = 0;
-        lo.grid_dim = dim3(N/128, M/128, 1);
+        // 1D group-M swizzle grid for the wmma_dgemm.hpcc export
+        // bf16_gemm_impl<256, 128, 32, 4, 64, 32, 4>: (M/256)*(N/128) CTAs,
+        // 16 warps = 1024 threads. Keep in sync with the kernel export.
+        lo.grid_dim = dim3((M/256)*(N/128), 1, 1);
         lo.block_dim = dim3(1024, 1, 1);
         for (int i=0;i<3;++i) jit->launch(kernel, lo, da, db, dc, M, N, K);
         hcDeviceSynchronize();
@@ -68,7 +77,7 @@ int main(){
     }
     // launch overhead of DeepJIT path
     hcStream_t st; hcStreamCreate(&st);
-    int M=128,N=128,K=32; // tiny
+    int M=256,N=128,K=32; // tiny (minimum valid shape for the 256x128 export)
     void *da,*db,*dc; hcMalloc(&da,(size_t)M*K*2); hcMalloc(&db,(size_t)N*K*2); hcMalloc(&dc,(size_t)M*N*2);
     hcMemset(da,0,(size_t)M*K*2); hcMemset(db,0,(size_t)N*K*2); hcMemset(dc,0,(size_t)M*N*2);
     deep_jit::hpcc::LaunchOptions lo; lo.num_smem_bytes=0; lo.grid_dim=dim3(1,1,1); lo.block_dim=dim3(1024,1,1);
