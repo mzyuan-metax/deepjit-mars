@@ -7,11 +7,13 @@
 DeepJIT is a lightweight, header-only C++20 JIT runtime for GPU kernels: it compiles kernel
 source at runtime, caches the resulting binaries (memory + shared disk), loads them onto the
 device, and launches them with backend-specific options. Upstream targets NVIDIA CUDA and
-HUAWEI Ascend; this repository ports it to the **Mars HTHPCC** stack with a new
-`deep_jit::HPCC` backend (`htcc` compiles `.hpcc` sources to `.hcfb` fat binaries, loaded via
-`hcModuleLoadData` / resolved with `hcModuleGetFunction` / launched with
-`hcModuleLaunchKernel[Ex]`), and ships a DeepGEMM-style **BF16 GEMM production path**
-(shape-specialized JIT dispatch) plus **experimental attention kernels**.
+HUAWEI Ascend. This repository ports it to the **Mars HTHPCC** stack:
+
+1. **HPCC backend** — a new `deep_jit::HPCC` backend: `htcc` compiles `.hpcc` sources to
+   `.hcfb` fat binaries, loaded via `hcModuleLoadData`, resolved with `hcModuleGetFunction`,
+   launched with `hcModuleLaunchKernel[Ex]`.
+2. **BF16 GEMM production path** — DeepGEMM-style shape-specialized JIT dispatch.
+3. **Experimental attention kernels** — BF16 flash-attention forward through the same JIT chain.
 
 - Upstream: <https://github.com/deepseek-ai/DeepJIT> (MIT)
 - This repo: <https://github.com/mzyuan-metax/deepjit-mars> (MIT, see LICENSE)
