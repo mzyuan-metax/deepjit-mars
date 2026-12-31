@@ -6,10 +6,13 @@
 
 DeepJIT 是一个轻量级 header-only C++20 GPU kernel JIT 运行时：运行时编译 kernel 源码、
 缓存产物（内存 + 共享磁盘）、加载到设备并以后端选项启动。上游面向 NVIDIA CUDA 与
-HUAWEI Ascend；本仓库将其移植到 **Mars HTHPCC** 栈：新增 `deep_jit::HPCC` 后端
-（`htcc` 将 `.hpcc` 源码编译为 `.hcfb` fatbin，经 `hcModuleLoadData` 加载、
-`hcModuleGetFunction` 解析、`hcModuleLaunchKernel[Ex]` 启动），并附带 DeepGEMM 风格
-**BF16 GEMM 生产路径**（形状特化 JIT dispatch）与**注意力实验 kernel**。
+HUAWEI Ascend。本仓库将其移植到 **Mars HTHPCC** 栈：
+
+1. **HPCC 后端**——新增 `deep_jit::HPCC` 后端：`htcc` 将 `.hpcc` 源码编译为 `.hcfb`
+   fatbin，经 `hcModuleLoadData` 加载、`hcModuleGetFunction` 解析、
+   `hcModuleLaunchKernel[Ex]` 启动。
+2. **BF16 GEMM 生产路径**——DeepGEMM 风格形状特化 JIT dispatch。
+3. **注意力实验 kernel**——同一 JIT 链上的 BF16 flash-attention forward。
 
 - 上游：<https://github.com/deepseek-ai/DeepJIT>（MIT）
 - 本仓库：<https://github.com/mzyuan-metax/deepjit-mars>（MIT，见 LICENSE）
