@@ -13,9 +13,11 @@ BF16 GEMM 生产路径 + 注意力实验 kernel。
 - **内部版本线**：v0.1.0 – v0.1.9（移植 → GEMM 调优 → 注意力调优 → 整合归档，10 个 Release）。
   **版本线考证**：v0.1.x 为 deepjit-mars **自研迭代版本线**，非上游官方 tag——全部 10 个
   版本分支是 main 的祖先提交（线性累积历史，git merge-base --is-ancestor 逐一核实，无分叉
-  代码）；v0.1.3 与 v0.1.2 同 commit（8dc0029，无独立代码变更），v0.1.9 与 main 同 commit
-  （7373a85）；框架核心（include/deep_jit/）自 v0.1.0 后零变更。考证详见
-  `mars/docs/PORT-HISTORY.md`。
+  代码）；分支 v0.1.2 与 v0.1.3 指向同一 commit 8dc0029（= tag v0.1.3，无独立代码变更），
+  远端 tag v0.1.2 指向更早提交 e718346（与 8dc0029 差异含 python_api.cpp 代码面）——
+  「同 commit」仅分支层面成立；v0.1.9（7373a85）为 main 祖先提交（2026-12-24 快照时与
+  main tip 同 commit，main 其后已有文档增量提交）；框架核心（include/deep_jit/）自
+  v0.1.0 后零变更。考证详见 `mars/docs/PORT-HISTORY.md`。
 - **分支布局**：`main`（默认，上游 main 基线 + 适配优化迭代）+ `v0.1.0`–`v0.1.9` 迭代版本分支；
   Gitee 镜像 `gitee.com/mzyuan-metax/deepjit-mars`（仅代码/tag/Release）。
 
@@ -133,6 +135,12 @@ runner 改动后实跑验证，本批两轮 ALL_PASS——含 B5 修正后最终
 | v0.1.7 | d5da0b7 / 81d3ed9 | 祖先；代码树不同（GEMM 最终调优 115 TFLOPS） | 真机独立测试 PASS | test_backend PASS；bench 115.6/120.4；python binding PASS |
 | v0.1.8 | 86686e4 / 9bda19b | 祖先；代码树不同（注意力调优） | 真机独立测试 PASS | test_backend PASS；bench 115.4/120.3；python binding PASS；fa 编译 OK（113292 B）；注意力计时 fa2/fa3/fa2_128 = 14.8/14.9/15.9 TFLOPS @4096 h32 |
 | v0.1.9 | 7373a85 / a797435 | **与 main 同 commit** | **树等价，由 main 覆盖** | 同 SHA（7373a85）；main 全量 runner ALL_PASS |
+
+> 注（2027-01-01 复核）：本表为 2026-12-24 快照记录。v0.1.3 行「与 v0.1.2 同 commit」指
+> **分支 tip 层面**（分支 v0.1.2 与 v0.1.3 同指 8dc0029 = tag v0.1.3）；远端 tag v0.1.2
+> 指向更早提交 e718346，与 8dc0029 差异含 python_api.cpp 代码面——「同 commit」仅分支
+> 层面成立。v0.1.9 行「与 main 同 commit」以当日 main tip 7373a85 为口径；main 其后已有
+> 文档增量提交，v0.1.9 仍为 main 祖先提交。tag 一律不动（禁 force-push）。
 
 结论：10/10 分支覆盖结论齐全——2 项树等价（v0.1.3≡v0.1.2、v0.1.9≡main）、1 项仅文档
 差异（v0.1.6 代码由 v0.1.5 覆盖 + 直接证据补齐）、7 项真机独立测试全 PASS。框架核心
