@@ -29,13 +29,19 @@ attention tuning → consolidation), not upstream tags.
 | `main` (default) | Upstream main baseline + Mars adaptation | ✅ Active | Full feature set + functional test suite (`mars/tests/`) |
 | `v0.1.0` | Iteration snapshot | ✅ | Initial port: HPCC backend + first GEMM kernels |
 | `v0.1.1` | Iteration snapshot | ✅ | First GEMM tuning round + shape specialization |
-| `v0.1.2` / `v0.1.3` | Iteration snapshot (same commit) | ✅ | Benchmark sync + Python binding |
+| `v0.1.2` / `v0.1.3` | Iteration snapshot (branch tips at same commit) | ✅ | Benchmark sync + Python binding |
 | `v0.1.4` | Iteration snapshot | ✅ | hcBLAS-normalized benchmarks + TileLang baseline |
 | `v0.1.5` | Iteration snapshot | ✅ | DeepGEMM-native comparison + attention kernels |
 | `v0.1.6` | Iteration snapshot | ✅ | Docs-only over v0.1.5 |
 | `v0.1.7` | Iteration snapshot | ✅ | GEMM tuned to 115 TFLOPS (single-buffer BK=64) |
 | `v0.1.8` | Iteration snapshot | ✅ | Attention tuning (register softmax, shape-aware configs) |
-| `v0.1.9` | Iteration snapshot (= main) | ✅ | Repository layout consolidation |
+| `v0.1.9` | Iteration snapshot (ancestor of current main) | ✅ | Repository layout consolidation |
+
+> Note: branches `v0.1.2` and `v0.1.3` point to the same commit (8dc0029, which is also
+> tag `v0.1.3`); remote tag `v0.1.2` points to an earlier commit (e718346, whose diff to
+> 8dc0029 includes a code-side change in the Python binding) — "same commit" holds at the
+> branch level only. `v0.1.9` (7373a85) is an ancestor commit of the current `main`, which
+> has since advanced with documentation-only commits.
 
 ## 2. Features
 
